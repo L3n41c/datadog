@@ -57,7 +57,7 @@ public:
     virtual ~component() = default;
     virtual std::string_view component_name() const noexcept = 0;
     virtual std::string_view plugin_name() const noexcept = 0;
-    virtual config_ref config() noexcept = 0;     // type-erased access to live config (doc 03)
+    virtual const config_ref &config() noexcept = 0;  // type-erased live config (doc 03)
     virtual auto run() -> boost::asio::awaitable<void> = 0;  // main coroutine, co_spawn'd by the manager
 };
 
