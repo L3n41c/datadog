@@ -33,11 +33,27 @@ comment   = "#" , { char - newline } ;
 ```
 
 An unquoted token is interpreted as boolean, then duration (integer followed by a unit), then
-integer, then real, then URL (if `boost::urls::parse_uri` accepts it and it has a scheme),
-otherwise as a plain string. Quoted strings are always strings. `#` starts a comment only where
+integer, then real, then URL (if it contains `://` and `boost::urls::parse_uri` accepts it),
+otherwise as a plain string. Quoted strings are always strings — except inside arrays, where
+quoting only protects the delimiters: a quoted element that is a valid URL keeps the URL type.
+`#` starts a comment only where
 a token would start (beginning of a line or after whitespace) and outside a quoted string —
 inside a bare token it is part of the token, so URL fragments (`https://host/p#section`) survive.
 Whitespace around tokens is insignificant.
+
+Reals are converted with `strtod` semantics: representable subnormals (underflow) are accepted;
+only a result of ±HUGE_VAL (`ERANGE` overflow) is a `real out of range` error. This keeps
+`to_string(config_value)` output always re-parseable, including `denorm_min`.
+
+Inside an array, a bare element also stops at `,` and at `]` — except a `]` that closes a `[`
+inside the element itself (e.g. the IPv6 host of `http://[::1]:8080`), which stays part of the
+token. A URL element containing `,` (or whitespace, `"`) cannot be written bare, so `to_string`
+emits such URL elements quoted; the grammar reads a quoted element back as a URL when its raw
+text (escapes still intact) contains `://` and it parses as a URL — preserving both the
+delimiters and the type across a round-trip. Conversely, a *string* element that merely looks
+like a URL is emitted with its `/` escaped as `\/` (raw text then has no `://`), so it
+re-parses as a string: URL and URL-looking string elements are both representable.
+Escapes in quoted strings are `\\`, `\"`, `\/`, `\n`, `\t`, `\r`.
 
 Example (`/etc/datadog/datadog.conf`):
 
@@ -74,7 +90,8 @@ Rules:
 - The reserved section `[core]` configures the daemon itself (table below) and never
   instantiates a component.
 - An optional `name` parameter gives the component its explicit name; otherwise the component
-  is named `<plugin>#<n>` (`n` = 0-based occurrence index of that plugin in the file).
+  is named `<plugin>#<n>` (`n` = 0-based occurrence index of that plugin in the file — every
+  section of the plugin counts, whether it is explicitly named or not).
   Component names must be unique; duplicates are a config error.
 - Unknown keys, type mismatches, and duplicate keys are config errors reported with the
   section name and line/column; the whole file is validated before anything is applied.
@@ -90,6 +107,44 @@ Rules:
 | `socket` | path of the control Unix socket | `/run/datadog/datadog.sock` |
 | `plugin_path` | colon-separated directories | compiled-in default |
 | `config` | path of the config file (alternative to `--config`) | — |
+
+## Parser API (`include/datadog/config_grammar.hpp`)
+
+The grammar above is implemented once, with Boost.Spirit X3, in `src/core/config_grammar.cpp`:
+
+```cpp
+struct config_section {
+    std::string plugin;           // plugin name from the [header]
+    std::string component_name;   // `name` parameter, or `<plugin>#<n>` (derived, doc 06)
+    config_params params;         // body parameters, `name` excluded (consumed by the parser)
+};
+
+struct config_tree {
+    config_params core;               // the reserved [core] section (empty if absent)
+    std::vector<config_section> sections;  // component sections, in file order
+};
+
+struct config_error {
+    std::size_t line, column;     // 1-based
+    std::string message;
+    std::string what() const;     // "line:column: message"
+};
+
+std::expected<config_tree, config_error> parse_config(std::string_view text);
+std::expected<config_value, config_error> parse_value(std::string_view text);
+```
+
+- `parse_config` parses a whole file: sections in order, `[core]` at most once, duplicate keys
+  within a section and duplicate component names are errors, each reported with the line and
+  column of the offending token (syntax errors go through the X3 expectation operator and are
+  rethrown to a single catch that computes the position).
+- The reserved `name` parameter is consumed by the parser: it becomes `component_name` and is
+  removed from `params`, so it never reaches the plugin's config schema (where it would be an
+  unknown key).
+- `parse_value` parses exactly one value (the `value` production of the grammar) and is reused
+  by the IPC `set` command (doc 07), so `20s`, `https://…`, `true`, `[1, 2]` are typed the same
+  way everywhere. `to_string(config_value)` (below) formats a value back into exactly this
+  grammar, which makes `dump` output re-parseable.
 
 ## Typed values: `config_value`
 
