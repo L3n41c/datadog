@@ -19,7 +19,8 @@ Grammar (EBNF):
 config    = { section } ;
 section   = "[" , plugin_name , "]" , { param } ;
 param     = identifier , ":" , value ;
-value     = boolean | duration | integer | real | url | string | array ;
+value     = scalar | array ;
+scalar    = boolean | duration | integer | real | url | string ;
 boolean   = "true" | "false" ;
 integer   = [ "-" ] , digit , { digit } ;
 real      = [ "-" ] , digit , { digit } , "." , { digit } ;
@@ -27,14 +28,16 @@ duration  = integer , unit ;
 unit      = "ns" | "us" | "ms" | "s" | "m" | "h" ;
 url       = scheme , "://" , { char - " " } ;   (* parsed/validated by boost::urls::parse_uri *)
 string    = '"' , { escaped_char } , '"' | bare_token ;
-array     = "[" , [ value , { "," , value } ] , "]" ;
+array     = "[" , [ scalar , { "," , scalar } ] , "]" ;   (* flat: arrays cannot nest *)
 comment   = "#" , { char - newline } ;
 ```
 
 An unquoted token is interpreted as boolean, then duration (integer followed by a unit), then
 integer, then real, then URL (if `boost::urls::parse_uri` accepts it and it has a scheme),
-otherwise as a plain string. Quoted strings are always strings. `#` starts a comment anywhere
-outside a quoted string. Whitespace around tokens is insignificant.
+otherwise as a plain string. Quoted strings are always strings. `#` starts a comment only where
+a token would start (beginning of a line or after whitespace) and outside a quoted string —
+inside a bare token it is part of the token, so URL fragments (`https://host/p#section`) survive.
+Whitespace around tokens is insignificant.
 
 Example (`/etc/datadog/datadog.conf`):
 
@@ -95,15 +98,25 @@ Parsed values are not strings internally (see `AGENTS.md`: never store composite
 
 ```cpp
 // include/datadog/config.hpp (core)
-using config_value = std::variant<
+using config_scalar = std::variant<
     std::monostate,                    // absent
     bool,
     std::int64_t,
     double,
     std::chrono::nanoseconds,          // all durations normalize to nanoseconds
     boost::urls::url,                  // validated at parse time
-    std::string,
-    std::vector<config_value>          // arrays
+    std::string
+>;
+
+// Arrays are flat (elements are scalars, never arrays). This keeps config_value a plain
+// non-recursive std::variant alias — a variant cannot name itself as an alternative, and a
+// recursive variant would trip clang's incomplete-type rules and misc-no-recursion.
+using config_array = std::vector<config_scalar>;
+
+using config_value = std::variant<
+    std::monostate, bool, std::int64_t, double,
+    std::chrono::nanoseconds, boost::urls::url, std::string,
+    config_array                       // arrays
 >;
 
 using config_params = std::vector<std::pair<std::string, config_value>>;  // ordered, dup-checked

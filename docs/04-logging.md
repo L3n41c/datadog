@@ -6,10 +6,11 @@ write to `std::cout`/`std::cerr` directly.
 ## Severity
 
 The core defines its own severity enum (so config files and IPC use stable names) in
-`include/datadog/logging.hpp`:
+`include/datadog/severity.hpp` (its own header because `common_config` in `config.hpp` holds a
+`log_level` field; `logging.hpp` includes it):
 
 ```cpp
-enum class severity { trace, debug, info, warning, error, critical };
+enum class severity : std::uint8_t { trace, debug, info, warning, error, critical };
 std::string_view to_string(severity) noexcept;
 std::optional<severity> parse_severity(std::string_view) noexcept;
 std::ostream& operator<<(std::ostream&, severity);   // for Boost.Log formatters

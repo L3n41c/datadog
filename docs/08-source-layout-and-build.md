@@ -6,6 +6,7 @@
 include/datadog/               public headers of the core library (Doxygen-documented)
   plugin_api.hpp               component, plugin_descriptor, create_params, kPluginAbiVersion
   config.hpp                   config_value, config_atomic, common_config, config_ref, schema helpers
+  severity.hpp                 severity enum + name conversions (doc 04; included by config.hpp)
   config_grammar.hpp           Boost.Spirit X3 grammar for the config file and single values
   plugin_registry.hpp          Boost.Dll wrapper (load/release, refcounting)
   component_manager.hpp        doc 06
@@ -15,7 +16,7 @@ include/datadog/               public headers of the core library (Doxygen-docum
 src/
   core/                        target datadog_core → libdatadog_core.so (shared by all)
     CMakeLists.txt
-    config.cpp  config_grammar.cpp  plugin_registry.cpp
+    config.cpp  plugin_api.cpp  config_grammar.cpp  plugin_registry.cpp
     component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
   datadogd/                    daemon executable (main.cpp + daemon wiring)
   datadogctl/                  CLI executable (main.cpp + command implementations)
@@ -78,3 +79,12 @@ primary design.
   `DATADOG_BUILD_DOCS`).
 - Tests: one `test_<target>.cpp` per target, GTest, colocated; every new behavior gets a test;
   build and test with `cmake --workflow --preset dev` (and the sanitizer presets in CI).
+- The `dev-cfi` preset passes `-fsanitize-cfi-cross-dso`: the plugin ABI invokes `std::function`
+  targets (`field_view` get/set) across DSO boundaries, and with thin LTO + hidden visibility
+  cross-DSO CFI needs canonical (typeinfo-name-based) type hashes or every such call is rejected.
+- `cmake/cfi-ignorelist.txt` limits `cfi-unrelated-cast` exceptions to libstdc++'s
+  `__aligned_buffer::_M_ptr` (raw storage before construction) and Boost.JSON's
+  `default_resource::get` (singleton storage from the uninstrumented vcpkg library).
+  The same missing metadata requires `cfi-nvcall` and `cfi-vcall` exceptions for
+  `boost::container::pmr::memory_resource`. All other types retain these call checks;
+  indirect call checks and cross-DSO CFI remain enabled.
