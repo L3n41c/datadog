@@ -1,0 +1,16 @@
+[cfi-unrelated-cast]
+# libstdc++ casts raw storage to T* before make_shared constructs T. No vtable exists yet.
+fun:_ZN9__gnu_cxx16__aligned_buffer*6_M_ptrEv
+fun:_ZNK9__gnu_cxx16__aligned_buffer*6_M_ptrEv
+
+# Boost.JSON casts its singleton storage to memory_resource*. Its vtable comes from the
+# uninstrumented vcpkg library, so CFI has no type metadata for this otherwise valid cast.
+fun:_ZN5boost4json6detail16default_resource3getEv
+
+[cfi-nvcall]
+# Calls to this allocator have the same missing vtable metadata as default_resource::get.
+type:boost::container::pmr::memory_resource
+
+[cfi-vcall]
+# Its inline allocation wrappers dispatch to the uninstrumented library's virtual methods.
+type:boost::container::pmr::memory_resource

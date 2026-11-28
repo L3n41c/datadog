@@ -82,3 +82,9 @@ primary design.
 - The `dev-cfi` preset passes `-fsanitize-cfi-cross-dso`: the plugin ABI invokes `std::function`
   targets (`field_view` get/set) across DSO boundaries, and with thin LTO + hidden visibility
   cross-DSO CFI needs canonical (typeinfo-name-based) type hashes or every such call is rejected.
+- `cmake/cfi-ignorelist.txt` limits `cfi-unrelated-cast` exceptions to libstdc++'s
+  `__aligned_buffer::_M_ptr` (raw storage before construction) and Boost.JSON's
+  `default_resource::get` (singleton storage from the uninstrumented vcpkg library).
+  The same missing metadata requires `cfi-nvcall` and `cfi-vcall` exceptions for
+  `boost::container::pmr::memory_resource`. All other types retain these call checks;
+  indirect call checks and cross-DSO CFI remain enabled.
