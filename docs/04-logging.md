@@ -32,8 +32,8 @@ auto sink = boost::make_shared<async_sink_t>(boost::make_shared<backend_t>(...))
 boost::log::core::get()->add_sink(sink);
 ```
 
-`[core] log_queue: drop_on_overflow` switches to a `bounded_fifo_queue` +
-`drop_on_overflow` policy and counts dropped records (reported in `status`), for environments
+`[core] log_queue: drop_on_overflow` switches to a `bounded_fifo_queue` (capacity 4096) +
+`drop_on_overflow` policy, which silently discards records on overflow, for environments
 where unbounded memory growth is worse than losing logs. Either way the logging call itself
 stays non-blocking.
 
@@ -45,12 +45,12 @@ drained), then `core->remove_all_sinks()`.
 | Target | Backend | Notes |
 |---|---|---|
 | `stderr` (development) | `text_ostream_backend` on `std::cerr`, `auto_flush(true)` | default when running in a terminal / under a debugger |
-| `journald` (production, systemd service) | custom sink backend calling `sd_journal_send` (native protocol, see below); fallback: `syslog_backend` with `use_impl = syslog::unix_socket_based`, target `/dev/log` | native protocol by default — structured fields, no text parsing; syslog input only when built without libsystemd or when the native socket is absent (containers) |
-| `file:<path>` | `text_file_backend` with size-based rotation | for exotic setups |
-| `syslog:<host>:<port>` | `syslog_backend` with `udp_socket_based` (or `tcp_socket_based`) and `set_target_address(host, port)` | remote syslog server |
+| `journald` (production, systemd service) | custom sink backend calling `sd_journal_sendv` (native protocol, see below); fallback: a small custom backend sending RFC3164 datagrams to `/dev/log`, then `stderr` | native protocol by default — structured fields, no text parsing; syslog input only when built without libsystemd or when the native socket is absent (containers) |
+| `file:<path>` | `text_file_backend` opened in append mode, size-based rotation to `<path>.%N`, final rotation disabled, and a file-collector scan at startup (`scan_for_files(scan_matching)`) resumes the `%N` counter from existing archives | for exotic setups; a restart appends to the existing file, rotation preserves the history, and the active file is never renamed away at shutdown — the counter resume also guarantees a restart never overwrites an existing `<path>.N` archive |
+| `syslog:<host>:<port>` | libboost_log's `syslog_backend` with `udp_socket_based` and `set_target_address(host, port)` | remote syslog server |
 
-Severity → syslog level mapping uses `custom_severity_mapping<severity>("Severity")` mapping
-our six levels onto the eight syslog levels (used by the syslog backends).
+Severity → syslog level mapping (our six levels onto the eight syslog levels, used by the
+remote syslog backend) is a `severity_mapper_type` lambda built from `syslog_priority()`.
 
 ### journald: native protocol (`sd_journal_send`) vs syslog socket
 
@@ -66,16 +66,27 @@ daemon, not an input):
 | Queryable with `journalctl COMPONENT=bar-prod`, `journalctl -o json` | yes | only via `SYSLOG_IDENTIFIER`; everything else is buried in the message text |
 | Message payload | binary-safe (newlines, NULs allowed in `MESSAGE=`) | line-based text |
 | Trusted metadata (`_PID`, `_UID`, `_GID`, `_COMM`, `_SYSTEMD_UNIT` added by journald from the socket credentials, non-forgeable) | yes | yes |
-| Dependency | libsystemd (vcpkg port `libsystemd`, Linux only) | none |
+| Dependency | libsystemd, from the host OS package `libsystemd-dev` (Linux only, CMake option `DATADOG_WITH_SYSTEMD`; deliberately NOT a vcpkg port) | none |
 
 Decision: the production `journald` target is a **custom Boost.Log sink backend** (about a
-hundred lines, implementing the sink-backend `consume(record)` concept) that extracts the
-record's attributes and calls `sd_journal_send` / `sd_journal_sendv` with `PRIORITY=<mapped
-severity>`, `MESSAGE=<formatted message>`, `COMPONENT=<channel = component name>`, optionally
-`CODE_FILE`/`CODE_LINE`. The `syslog_backend` → `/dev/log` remains as the automatic fallback
-when built without libsystemd (build option `DATADOG_WITH_SYSTEMD=OFF`) or when the native
-socket does not exist; if `/dev/log` does not exist either (e.g. containers without any local
-logging daemon), the daemon falls back to `stderr` and logs a warning.
+hundred lines, implementing the formatted sink-backend `consume(record, message)` concept)
+that extracts the record's attributes and calls `sd_journal_sendv` with `PRIORITY=<mapped
+severity>`, `MESSAGE=<formatted message>`, `COMPONENT=<channel = component name>` (plus the
+`CODE_FILE`/`CODE_LINE` fields the `sd_journal_sendv` macro adds automatically). The
+fallback to the syslog input socket `/dev/log` is a small custom backend sending RFC3164
+datagrams (PRI encodes the user facility: `<14>` for info, not the kernel-style `<6>`) over a
+connected, **non-blocking** `AF_UNIX` datagram socket (a receiver that
+stopped draining must never stall the feeding thread; the datagram is dropped on
+`would_block`) — Boost 1.92's `syslog_backend` has no
+unix-socket implementation (`syslog::native` is not compiled into the prebuilt library).
+This `/dev/log` fallback is used when built without libsystemd (build option
+`DATADOG_WITH_SYSTEMD=OFF`) or when the native journal socket is absent or unusable —
+usability is probed at startup with a real `sd_journal_sendv` record, so a stale
+`/run/systemd/journal/socket` also triggers the fallback. The backend reports whether the
+datagram socket actually connected: if
+`/dev/log` does not exist, or exists but refuses connections (e.g. a stale socket left by
+a stopped syslog daemon), the daemon falls back to `stderr` and logs a warning — the
+fallback is never installed on a socket that would silently drop every record.
 
 Format (all backends): `[TimeStamp] [Severity] [Channel] Message`, where `Channel` is the
 component name. `add_common_attributes()` registers `TimeStamp` and `LineID`.
@@ -88,18 +99,37 @@ Each component creates its logger through the core helper:
 ```cpp
 // core helper — each component calls this once at creation
 auto logger = datadog::make_component_logger(component_name, cfg_.log_level);
-// internally: sources::channel_logger_mt<severity> with Channel = component_name, and a filter
-//   [](const attribute_value_set& s) { return s[severity] >= level.load(relaxed); }
-// the filter reads the atomic on every record, so changing log_level at runtime is hot.
+// internally: sources::severity_channel_logger_mt<severity, std::string> with
+// Channel = component_name, plus a "LogLevel" attribute implemented as a lazy
+// attributes::function that reads the config_atomic on every extraction. The sink-side
+// filter installed by start_logging() compares Severity >= LogLevel on every record, so
+// changing log_level at runtime is hot. (Boost.Log >= 1.86 removed source-side logger
+// filters, hence the LogLevel attribute + sink filter instead of logger.add_filter.)
 ```
 
-Usage in plugin code: `BOOST_LOG_CHANNEL_SEV(logger, severity::info) << "...";` — never block,
-never lock (the `_mt` logger is thread-safe, and the sink is asynchronous anyway).
+Usage in plugin code: `BOOST_LOG_SEV(logger, severity::info) << "...";` (the channel comes
+from the logger itself) — never block, never lock (the `_mt` logger is thread-safe, and the
+sink is asynchronous anyway).
 
 The daemon-wide default level comes from `[core] log_level`; a component's own `log_level`
 parameter overrides it. Changing it at runtime (`datadogctl set <component> log_level debug`)
 goes through the generic `field_view::set` path (doc 03) and takes effect on the next record —
 no restart, no re-creation of the component.
+
+## Core API (`include/datadog/logging.hpp`)
+
+- `parse_log_target(spec)` / `to_string(log_target)` — parse/format `[core] log_target`
+  (`stderr`, `journald`, `file:<path>`, `syslog:<host>[:<port>]`, default port 514).
+- `logging_config_from_params(core_params)` — extracts `log_target`/`log_queue` from the
+  parsed `[core]` section (other keys are ignored; they belong to other subsystems).
+- `start_logging(logging_config)` — registers TimeStamp/LineID once, then installs one
+  `asynchronous_sink` per backend with the queue policy from `log_queue`, and the sink-side
+  `Severity >= LogLevel` filter on every sink.
+- `stop_logging()` — `core->flush()` (drains every queue) then `remove_all_sinks()`.
+- `make_component_logger(name, config_atomic<severity>&)` — the per-component logger above.
+- `core_log_level()` — the daemon-wide default level atomic, initialized from
+  `[core] log_level`.
+- `syslog_priority(severity)` — severity → syslog priority mapping (LOG_DEBUG..LOG_CRIT).
 
 ## Rules for plugin authors
 

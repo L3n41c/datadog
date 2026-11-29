@@ -94,6 +94,12 @@ jobs:
         with:
           python-version: '3.x'
 
+      # gcovr's lxml dependency has no wheel for the runner image's Python and builds from
+      # source, which needs the libxml2/libxslt development packages.
+      - name: Install libxml2/libxslt dev packages for gcovr's lxml
+        if: matrix.preset == 'coverage' && matrix.compiler.name == 'gcc'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-dev libxslt1-dev
+
       - name: Install gcovr (pinned in requirements-coverage.txt, updated by Dependabot)
         if: matrix.preset == 'coverage' && matrix.compiler.name == 'gcc'
         run: python -m pip install -r .github/requirements-coverage.txt

@@ -4,21 +4,30 @@
 #include <datadog/config.hpp>
 #include <datadog/config_grammar.hpp>
 #include <datadog/core.hpp>
+#include <datadog/logging.hpp>
 #include <datadog/plugin_api.hpp>
 #include <datadog/severity.hpp>
 #include <datadog/version.h>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/local/datagram_protocol.hpp>
 #include <boost/describe/class.hpp>
 #include <boost/json/object.hpp>
+#include <boost/log/sources/record_ostream.hpp>
+#include <boost/log/sources/severity_feature.hpp>
 #include <boost/url/url.hpp>
 #include <gtest/gtest.h>
+
+#include "detail/dev_log_backend.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <ratio>
@@ -773,4 +782,405 @@ TEST(ConfigGrammarTest, UrlLookingStringsInArraysStayStrings) {
 	ASSERT_EQ(elements.size(), 1U);
 	EXPECT_TRUE(std::holds_alternative<std::string>(elements.at(0)));
 	// While a real URL element with a ',' still round-trips as a URL (previous test).
+}
+
+// --- Logging (doc 04) ---
+
+namespace {
+
+std::string read_whole_file(const std::filesystem::path &path) {
+	const std::ifstream stream{path};
+	std::ostringstream content;
+	content << stream.rdbuf();
+	return content.str();
+}
+
+} // namespace
+
+TEST(LogTargetTest, ParsesAllKinds) {
+	const auto stderr_target = datadog::parse_log_target("stderr");
+	ASSERT_TRUE(stderr_target.has_value());
+	EXPECT_EQ(stderr_target->kind, datadog::log_target_kind::stderr);
+
+	const auto journald_target = datadog::parse_log_target("journald");
+	ASSERT_TRUE(journald_target.has_value());
+	EXPECT_EQ(journald_target->kind, datadog::log_target_kind::journald);
+
+	const auto file_target = datadog::parse_log_target("file:/var/log/datadog/app.log");
+	ASSERT_TRUE(file_target.has_value());
+	EXPECT_EQ(file_target->kind, datadog::log_target_kind::file);
+	EXPECT_EQ(file_target->detail, "/var/log/datadog/app.log");
+
+	const auto syslog_target = datadog::parse_log_target("syslog:example.org:601");
+	ASSERT_TRUE(syslog_target.has_value());
+	EXPECT_EQ(syslog_target->kind, datadog::log_target_kind::syslog);
+	EXPECT_EQ(syslog_target->detail, "example.org");
+	EXPECT_EQ(syslog_target->port, 601);
+
+	// The port is optional and defaults to 514.
+	const auto default_port = datadog::parse_log_target("syslog:example.org");
+	ASSERT_TRUE(default_port.has_value());
+	EXPECT_EQ(default_port->port, datadog::kDefaultSyslogPort);
+}
+
+TEST(LogTargetTest, RejectsBadSpecs) {
+	for (const std::string_view bad : {
+	         "",
+	         "foo",
+	         "file:",
+	         "syslog:",
+	         "syslog:host:",
+	         "syslog:host:0",
+	         "syslog:host:65536",
+	         "syslog:host:4294967297", // wraps to 1 if the accumulator is not checked
+	         "syslog:host:abc",
+	         "syslog:host:12x",
+	     }) {
+		EXPECT_FALSE(datadog::parse_log_target(bad).has_value()) << bad;
+	}
+}
+
+TEST(LogTargetTest, ToStringRoundTrips) {
+	for (const std::string_view spec :
+	     {"stderr", "journald", "file:/tmp/x.log", "syslog:example.org:601"}) {
+		const auto parsed = datadog::parse_log_target(spec);
+		ASSERT_TRUE(parsed.has_value()) << spec;
+		EXPECT_EQ(datadog::to_string(*parsed), spec);
+	}
+}
+
+TEST(LoggingConfigTest, DefaultsWhenCoreSectionIsEmpty) {
+	const auto config = datadog::logging_config_from_params({});
+	ASSERT_TRUE(config.has_value());
+	EXPECT_EQ(config->target.kind, datadog::log_target_kind::stderr);
+	EXPECT_FALSE(config->drop_on_overflow);
+}
+
+TEST(LoggingConfigTest, ReadsLogTargetAndLogQueueAndIgnoresOtherKeys) {
+	const datadog::config_params params{
+	    {"log_target", std::string{"journald"}},
+	    {"log_queue", std::string{"drop_on_overflow"}},
+	    {"log_level", std::string{"debug"}},
+	    {"threads", std::int64_t{4}},
+	    {"socket", std::string{"/run/datadog/datadog.sock"}},
+	};
+	const auto config = datadog::logging_config_from_params(params);
+	ASSERT_TRUE(config.has_value());
+	EXPECT_EQ(config->target.kind, datadog::log_target_kind::journald);
+	EXPECT_TRUE(config->drop_on_overflow);
+	EXPECT_EQ(config->level, datadog::severity::debug);
+}
+
+TEST(LoggingConfigTest, RejectsBadLogLevel) {
+	const auto bad_level =
+	    datadog::logging_config_from_params({{"log_level", std::string{"verbose"}}});
+	EXPECT_FALSE(bad_level.has_value());
+}
+
+TEST(LoggingConfigTest, StartLoggingAppliesCoreLogLevel) {
+	datadog::logging_config config{};
+	config.level = datadog::severity::warning;
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+	EXPECT_EQ(datadog::core_log_level().load_value(), datadog::severity::warning);
+	datadog::stop_logging();
+	datadog::core_log_level().store_value(datadog::severity::info); // restore the default
+}
+
+TEST(LoggingTest, UnresolvableSyslogHostIsAConfigErrorNotAnException) {
+	// set_target_address resolves the host synchronously and throws on failure; start_logging
+	// must report it as std::unexpected instead (doc 04).
+	const auto parsed = datadog::parse_log_target("syslog:nonexistent.invalid:514");
+	ASSERT_TRUE(parsed.has_value());
+	datadog::logging_config config{};
+	config.target = *parsed;
+	const auto started = datadog::start_logging(config);
+	ASSERT_FALSE(started.has_value());
+	EXPECT_NE(started.error().find("log_target"), std::string::npos);
+}
+
+TEST(LoggingConfigTest, RejectsBadValues) {
+	const auto bad_target_type =
+	    datadog::logging_config_from_params({{"log_target", std::int64_t{42}}});
+	EXPECT_FALSE(bad_target_type.has_value());
+	const auto bad_target =
+	    datadog::logging_config_from_params({{"log_target", std::string{"carrier-pigeon"}}});
+	ASSERT_FALSE(bad_target.has_value());
+	EXPECT_NE(bad_target.error().find("log_target"), std::string::npos);
+	const auto bad_queue =
+	    datadog::logging_config_from_params({{"log_queue", std::string{"block"}}});
+	EXPECT_FALSE(bad_queue.has_value());
+	const auto bad_queue_type = datadog::logging_config_from_params({{"log_queue", true}});
+	EXPECT_FALSE(bad_queue_type.has_value());
+}
+
+TEST(SyslogPriorityTest, MapsAllLevels) {
+	// RFC3164 priorities: debug=7, info=6, warning=4, error=3, critical=2.
+	constexpr int kExpectedDebug = 7;
+	constexpr int kExpectedInfo = 6;
+	constexpr int kExpectedWarning = 4;
+	constexpr int kExpectedError = 3;
+	constexpr int kExpectedCritical = 2;
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::trace), kExpectedDebug);
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::debug), kExpectedDebug);
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::info), kExpectedInfo);
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::warning), kExpectedWarning);
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::error), kExpectedError);
+	EXPECT_EQ(datadog::syslog_priority(datadog::severity::critical), kExpectedCritical);
+}
+
+TEST(SyslogPriorityTest, Rfc3164PriEncodesUserFacility) {
+	// RFC3164 PRI = facility * 8 + severity; the local /dev/log line uses the user facility (1),
+	// so an info record is <14>, not <6> (which would denote a kernel message).
+	EXPECT_EQ((datadog::detail::kSyslogUserFacility * 8) +
+	              datadog::syslog_priority(datadog::severity::info),
+	          14);
+	EXPECT_EQ((datadog::detail::kSyslogUserFacility * 8) +
+	              datadog::syslog_priority(datadog::severity::critical),
+	          10);
+}
+
+TEST(CoreLogLevelTest, DefaultsToInfoAndIsHotChangeable) {
+	EXPECT_EQ(datadog::core_log_level().load_value(), datadog::severity::info);
+	datadog::core_log_level().store_value(datadog::severity::warning);
+	EXPECT_EQ(datadog::core_log_level().load_value(), datadog::severity::warning);
+	datadog::core_log_level().store_value(datadog::severity::info); // restore the default
+}
+
+TEST(LoggingTest, StderrTargetStartsAndStops) {
+	const auto started = datadog::start_logging(datadog::logging_config{});
+	ASSERT_TRUE(started.has_value()) << started.error();
+	datadog::stop_logging();
+}
+
+TEST(LoggingTest, FileTargetFiltersByHotLevelAndFlushesOnStop) {
+	const auto path = std::filesystem::temp_directory_path() / "datadog-core-test-hot-level.log";
+	std::filesystem::remove(path);
+	datadog::logging_config config{};
+	config.target = datadog::log_target{
+	    .kind = datadog::log_target_kind::file,
+	    .detail = path.string(),
+	    .port = datadog::kDefaultSyslogPort,
+	};
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+
+	datadog::config_atomic<datadog::severity> level{datadog::severity::info};
+	auto logger = datadog::make_component_logger("test-comp", level);
+	BOOST_LOG_SEV(logger, datadog::severity::debug) << "hidden-debug";
+	BOOST_LOG_SEV(logger, datadog::severity::info) << "visible-info";
+	level.store_value(datadog::severity::debug); // hot change, visible on the next record
+	BOOST_LOG_SEV(logger, datadog::severity::debug) << "now-visible-debug";
+	datadog::stop_logging(); // flush drains the queue before the file is read
+
+	const std::string content = read_whole_file(path);
+	EXPECT_NE(content.find("[info] [test-comp] visible-info"), std::string::npos);
+	EXPECT_NE(content.find("now-visible-debug"), std::string::npos);
+	EXPECT_EQ(content.find("hidden-debug"), std::string::npos);
+	std::filesystem::remove(path);
+}
+
+namespace {
+// ~1 KiB per record; the rotation size is 16 MiB, so this many records force >= 1 rotation.
+constexpr std::size_t kRotationFloodPadding = 1024;
+constexpr int kRotationFloodRecords = 17000;
+
+void flood_file_target(const datadog::logging_config &config, const std::string &marker) {
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+	datadog::config_atomic<datadog::severity> level{datadog::severity::info};
+	auto logger = datadog::make_component_logger("rotation", level);
+	const std::string padding(kRotationFloodPadding, 'x');
+	for (int i = 0; i < kRotationFloodRecords; ++i) {
+		BOOST_LOG_SEV(logger, datadog::severity::info) << marker << ' ' << i << ' ' << padding;
+	}
+	datadog::stop_logging(); // flush drains the queue before the files are inspected
+}
+} // namespace
+
+TEST(LoggingTest, FileTargetRotationCounterResumesAcrossRestarts) {
+	// After at least one rotation, a restart must not reset the %N counter to 0: the next
+	// rotation has to write a NEW archive "<path>.1", not overwrite the existing "<path>.0".
+	const auto dir = std::filesystem::temp_directory_path() / "datadog-core-test-rotation";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	const auto path = dir / "app.log";
+	datadog::logging_config config{};
+	config.target = datadog::log_target{
+	    .kind = datadog::log_target_kind::file,
+	    .detail = path.string(),
+	    .port = datadog::kDefaultSyslogPort,
+	};
+
+	flood_file_target(config, "first-boot"); // rotates at least once -> <path>.0 created
+	const auto archive0 = dir / "app.log.0";
+	ASSERT_TRUE(std::filesystem::exists(archive0));
+	const std::string first_archive_content = read_whole_file(archive0);
+	EXPECT_NE(first_archive_content.find("first-boot"), std::string::npos);
+
+	flood_file_target(config, "second-boot"); // must rotate to a new archive, not overwrite .0
+	EXPECT_EQ(read_whole_file(archive0), first_archive_content)
+	    << "archive <path>.0 was overwritten";
+	EXPECT_TRUE(std::filesystem::exists(dir / "app.log.1")) << "no new archive <path>.1 created";
+	std::filesystem::remove_all(dir);
+}
+
+TEST(LoggingTest, FileTargetAppendsAcrossRestarts) {
+	const auto path = std::filesystem::temp_directory_path() / "datadog-core-test-restart.log";
+	std::filesystem::remove(path);
+	datadog::logging_config config{};
+	config.target = datadog::log_target{
+	    .kind = datadog::log_target_kind::file,
+	    .detail = path.string(),
+	    .port = datadog::kDefaultSyslogPort,
+	};
+
+	const auto emit_marker = [&config](const std::string &marker) {
+		const auto started = datadog::start_logging(config);
+		ASSERT_TRUE(started.has_value()) << started.error();
+		datadog::config_atomic<datadog::severity> level{datadog::severity::info};
+		auto logger = datadog::make_component_logger("restart", level);
+		BOOST_LOG_SEV(logger, datadog::severity::info) << marker;
+		datadog::stop_logging(); // flush drains the queue before the file is read
+	};
+	emit_marker("first-boot");
+	emit_marker("second-boot"); // a restart must append, not truncate
+
+	const std::string content = read_whole_file(path);
+	EXPECT_NE(content.find("first-boot"), std::string::npos);
+	EXPECT_NE(content.find("second-boot"), std::string::npos);
+	std::filesystem::remove(path);
+}
+
+TEST(LoggingTest, UnboundedQueueDrainsEveryRecordOnStop) {
+	constexpr std::size_t kRecordCount = 2000;
+	const auto path = std::filesystem::temp_directory_path() / "datadog-core-test-flood.log";
+	std::filesystem::remove(path);
+	datadog::logging_config config{};
+	config.target = datadog::log_target{
+	    .kind = datadog::log_target_kind::file,
+	    .detail = path.string(),
+	    .port = datadog::kDefaultSyslogPort,
+	};
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+
+	datadog::config_atomic<datadog::severity> level{datadog::severity::trace};
+	auto logger = datadog::make_component_logger("flood", level);
+	// Enqueueing into an unbounded queue never blocks; stop_logging() must drain all of it.
+	for (std::size_t index = 0; index < kRecordCount; ++index) {
+		BOOST_LOG_SEV(logger, datadog::severity::info) << "line-" << index;
+	}
+	datadog::stop_logging();
+
+	const std::string content = read_whole_file(path);
+	EXPECT_EQ(static_cast<std::size_t>(std::ranges::count(content, '\n')), kRecordCount);
+	EXPECT_NE(content.find("line-" + std::to_string(kRecordCount - 1)), std::string::npos);
+	std::filesystem::remove(path);
+}
+
+TEST(LoggingTest, DropOnOverflowQueueStartsAndStops) {
+	const auto path = std::filesystem::temp_directory_path() / "datadog-core-test-bounded.log";
+	std::filesystem::remove(path);
+	datadog::logging_config config{};
+	config.target = datadog::log_target{
+	    .kind = datadog::log_target_kind::file,
+	    .detail = path.string(),
+	    .port = datadog::kDefaultSyslogPort,
+	};
+	config.drop_on_overflow = true;
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+
+	datadog::config_atomic<datadog::severity> level{datadog::severity::trace};
+	auto logger = datadog::make_component_logger("bounded", level);
+	constexpr std::size_t kRecordCount = 100;
+	for (std::size_t index = 0; index < kRecordCount; ++index) {
+		BOOST_LOG_SEV(logger, datadog::severity::info) << "line-" << index;
+	}
+	datadog::stop_logging();
+
+	const std::string content = read_whole_file(path);
+	const auto lines = static_cast<std::size_t>(std::ranges::count(content, '\n'));
+	EXPECT_GE(lines, 1U);
+	EXPECT_LE(lines, kRecordCount);
+	std::filesystem::remove(path);
+}
+
+TEST(LoggingTest, JournaldTargetStartsThroughTheFallbackChain) {
+	// With libsystemd and /run/systemd/journal/socket present this uses the native journal
+	// backend; otherwise it falls back to /dev/log or stderr (doc 04). Either way it must
+	// start, accept a record and stop cleanly.
+	const auto parsed = datadog::parse_log_target("journald");
+	ASSERT_TRUE(parsed.has_value());
+	datadog::logging_config config{};
+	config.target = *parsed;
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+
+	datadog::config_atomic<datadog::severity> level{datadog::severity::info};
+	auto logger = datadog::make_component_logger("journald-test", level);
+	BOOST_LOG_SEV(logger, datadog::severity::info) << "journald smoke record";
+	datadog::stop_logging();
+}
+
+TEST(LoggingTest, DevLogBackendConnectsToARealSocket) {
+	namespace asio = boost::asio;
+	const auto path = std::filesystem::temp_directory_path() / "datadog-core-test-dev-log.sock";
+	std::filesystem::remove(path);
+	asio::io_context io_context;
+	asio::local::datagram_protocol::socket receiver(io_context, asio::local::datagram_protocol());
+	// Throwing overloads: a bind failure fails the test with the system_error message.
+	receiver.bind(asio::local::datagram_protocol::endpoint(path.string()));
+
+	const datadog::detail::dev_log_backend backend(path);
+	EXPECT_TRUE(backend.connected());
+	// consume() sends on a non-blocking socket: a receiver that stopped draining must never
+	// block the feeding thread.
+	EXPECT_TRUE(backend.non_blocking());
+
+	receiver.close();
+	std::filesystem::remove(path);
+}
+
+TEST(LoggingTest, DevLogBackendReportsAStaleOrMissingSocket) {
+	// A socket path that exists but refuses connections (or does not exist at all) must be
+	// reported through connected() so start_logging() falls back to stderr instead of
+	// silently dropping every record (doc 04).
+	const auto missing = std::filesystem::temp_directory_path() / "datadog-core-test-no-such.sock";
+	std::filesystem::remove(missing);
+	EXPECT_FALSE(datadog::detail::dev_log_backend(missing).connected());
+
+	const auto regular_file =
+	    std::filesystem::temp_directory_path() / "datadog-core-test-not-a-socket";
+	{
+		std::ofstream stream{regular_file};
+		stream << "not a socket";
+	}
+	EXPECT_FALSE(datadog::detail::dev_log_backend(regular_file).connected());
+	std::filesystem::remove(regular_file);
+}
+
+TEST(LoggingTest, RemoteSyslogTargetStarts) {
+	const auto parsed = datadog::parse_log_target("syslog:127.0.0.1:514");
+	ASSERT_TRUE(parsed.has_value());
+	datadog::logging_config config{};
+	config.target = *parsed;
+	const auto started = datadog::start_logging(config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+
+	datadog::config_atomic<datadog::severity> level{datadog::severity::info};
+	auto logger = datadog::make_component_logger("syslog-test", level);
+	BOOST_LOG_SEV(logger, datadog::severity::info) << "syslog smoke record";
+	datadog::stop_logging();
+}
+
+TEST(LoggingTest, FileTargetRejectsRelativePaths) {
+	const auto parsed = datadog::parse_log_target("file:relative.log");
+	ASSERT_TRUE(parsed.has_value());
+	datadog::logging_config config{};
+	config.target = *parsed;
+	const auto started = datadog::start_logging(config);
+	ASSERT_FALSE(started.has_value());
+	EXPECT_NE(started.error().find("absolute"), std::string::npos);
 }

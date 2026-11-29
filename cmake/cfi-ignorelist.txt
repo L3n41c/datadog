@@ -7,10 +7,37 @@ fun:_ZNK9__gnu_cxx16__aligned_buffer*6_M_ptrEv
 # uninstrumented vcpkg library, so CFI has no type metadata for this otherwise valid cast.
 fun:_ZN5boost4json6detail16default_resource3getEv
 
+[cfi-icall]
+# boost::asio's service registry calls service factory functions that live in the
+# uninstrumented vcpkg libboost_log (the syslog backend's socket implementation registers asio
+# services there); those targets carry no CFI type metadata, so the indirect call at this call
+# site cannot be checked. Suppressed by call-site source file.
+src:*boost/asio/detail/impl/service_registry.ipp
+
 [cfi-nvcall]
 # Calls to this allocator have the same missing vtable metadata as default_resource::get.
 type:boost::container::pmr::memory_resource
 
+# std::shared_ptr control blocks allocated inside uninstrumented libraries (libboost_log's asio
+# internals) are released from libstdc++'s shared_ptr_base.h, which carries no CFI metadata for
+# them. Scoped to that call-site header, not to the type, so control blocks created by project
+# code elsewhere keep the check. (Per-file -fno-sanitize=cfi was tried and rejected: it breaks
+# thin-LTO linking with "inconsistent LTO Unit splitting".)
+src:*bits/shared_ptr_base.h*
+
+# Same for boost::shared_ptr control blocks: released from Boost's own smart_ptr detail headers.
+src:*boost/smart_ptr/detail/*
+
 [cfi-vcall]
 # Its inline allocation wrappers dispatch to the uninstrumented library's virtual methods.
 type:boost::container::pmr::memory_resource
+
+# Same uninstrumented control blocks as in [cfi-nvcall], reached through virtual calls from
+# libstdc++'s shared_ptr_base.h and Boost's smart_ptr detail headers.
+src:*bits/shared_ptr_base.h*
+src:*boost/smart_ptr/detail/*
+
+# boost::asio's service registry makes a virtual call on a service object whose vtable comes
+# from the uninstrumented vcpkg libboost_log (the remote syslog backend registers its socket
+# services there), so the object's type carries no CFI metadata. Scoped to that call site.
+src:*boost/asio/detail/impl/service_registry.ipp

@@ -101,6 +101,7 @@ endif()
 # Compiled Boost components; header-only ones (dll, asio, spirit, describe) come with
 # Boost::headers.
 find_package(Boost REQUIRED COMPONENTS log program_options url json)
+find_package(Threads REQUIRED)
 
 # --- Testing ---
 if(BUILD_TESTING)

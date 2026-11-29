@@ -3,13 +3,22 @@
 # libdatadog_core.so: shared core library linked by datadogd, datadogctl and every plugin (doc 08).
 # Public symbols are exported with DATADOG_API; everything else is hidden.
 
-add_library(datadog_core SHARED core.cpp config.cpp config_grammar.cpp plugin_api.cpp)
+add_library(datadog_core SHARED core.cpp config.cpp config_grammar.cpp logging.cpp plugin_api.cpp)
 add_library(Datadog::core ALIAS datadog_core)
 
 target_compile_definitions(datadog_core PRIVATE DATADOG_CORE_BUILD)
 
-# PUBLIC: the public headers (config.hpp, plugin_api.hpp) expose Boost.JSON / Boost.URL types.
-target_link_libraries(datadog_core PUBLIC Boost::headers Boost::json Boost::url)
+# PUBLIC: the public headers (config.hpp, plugin_api.hpp, logging.hpp) expose Boost.JSON / Boost.URL
+# / Boost.Log types, so consumers need those targets too.
+target_link_libraries(datadog_core PUBLIC Boost::headers Boost::json Boost::url Boost::log
+                                          Threads::Threads)
+
+# Native journald backend (doc 04): libsystemd comes from the host OS package (detected in the root
+# CMakeLists as Datadog::systemd), never from vcpkg — controlled by DATADOG_WITH_SYSTEMD.
+if(TARGET Datadog::systemd)
+    target_link_libraries(datadog_core PRIVATE Datadog::systemd)
+    target_compile_definitions(datadog_core PRIVATE DATADOG_WITH_SYSTEMD)
+endif()
 
 # GCC (15/16) with ASan at -O1 emits a -Wstringop-overflow false positive from the system header
 # boost/json/storage_ptr.hpp when boost::json::value objects are built in config.cpp (the atomic
@@ -34,5 +43,7 @@ install(TARGETS datadog_core LIBRARY DESTINATION lib)
 if(BUILD_TESTING AND DATADOG_BUILD_GTESTS)
     add_executable(test_datadog_core test_datadog_core.cpp)
     target_link_libraries(test_datadog_core PRIVATE GTest::gtest_main Datadog::core)
+    # So the test can include the internal detail/ headers (e.g. detail/dev_log_backend.hpp).
+    target_include_directories(test_datadog_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     gtest_discover_tests(test_datadog_core DISCOVERY_MODE PRE_TEST)
 endif()
