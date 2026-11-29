@@ -6,6 +6,7 @@
 #include <boost/json/array.hpp>
 #include <boost/json/object.hpp>
 #include <boost/json/string_view.hpp>
+#include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
 
 #include <array>
@@ -111,6 +112,37 @@ template <typename Raw> boost::json::value json_scalar(const Raw &raw) {
 	return result;
 }
 
+/// Array elements are separated by ',' and the array is closed by ']': a URL element whose
+/// text contains one of those (or whitespace or '"') must be quoted to survive re-parsing.
+/// The grammar classifies a quoted URL-looking array element back as a URL, so the element
+/// keeps its type across a to_string/parse_value round-trip (doc 03).
+std::string format_array_element(const config_scalar &element) {
+	if (std::holds_alternative<boost::urls::url>(element)) {
+		const std::string text(std::get<boost::urls::url>(element).buffer());
+		constexpr std::string_view delimiters = ",]\" \t\n\r\f\v";
+		if (text.find_first_of(delimiters) != std::string::npos) {
+			return format_scalar(text); // quote + escape, like a string
+		}
+		return to_string(element);
+	}
+	if (std::holds_alternative<std::string>(element)) {
+		const auto &text = std::get<std::string>(element);
+		// A string that looks like a URL would re-parse as a URL (quoted-URL rule in the
+		// grammar): escape its '/' as "\/" so the raw quoted text contains no "://" and the
+		// element stays a string across a round-trip (doc 03).
+		if (text.contains("://") && boost::urls::parse_uri(text).has_value()) {
+			std::string quoted = format_scalar(text);
+			std::size_t position = 0;
+			while ((position = quoted.find('/', position)) != std::string::npos) {
+				quoted.replace(position, 1, "\\/");
+				position += 2;
+			}
+			return quoted;
+		}
+	}
+	return to_string(element);
+}
+
 } // namespace
 
 std::string to_string(const config_scalar &value) {
@@ -128,7 +160,7 @@ std::string to_string(const config_value &value) {
 					    out += ", ";
 				    }
 				    first = false;
-				    out += to_string(element);
+				    out += format_array_element(element);
 			    }
 			    out += ']';
 			    return out;

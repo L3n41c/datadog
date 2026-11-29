@@ -2,6 +2,7 @@
 // (doc 03), plugin ABI (doc 02).
 
 #include <datadog/config.hpp>
+#include <datadog/config_grammar.hpp>
 #include <datadog/core.hpp>
 #include <datadog/plugin_api.hpp>
 #include <datadog/severity.hpp>
@@ -27,6 +28,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -73,6 +75,18 @@ BOOST_DESCRIBE_STRUCT(huge_unsigned_duration_config, (datadog::common_config), (
 constexpr std::int64_t kUpdatedValue = 9;
 constexpr std::int64_t kCountParam = 7;
 constexpr std::int64_t kCountSet = 43;
+
+// Named values for the grammar tests (magic numbers are not allowed outside macros).
+constexpr std::int64_t kAnswer = 42;
+constexpr std::int64_t kNegativeSeventeen = -17;
+constexpr double kOnePointFive = 1.5;
+constexpr std::chrono::nanoseconds kTwentySeconds{20'000'000'000};
+constexpr std::chrono::nanoseconds kOneAndHalfSeconds{1'500'000'000};
+constexpr std::chrono::nanoseconds kTwoMinutes{120'000'000'000};
+constexpr std::chrono::nanoseconds kOneHour{3'600'000'000'000};
+constexpr std::chrono::nanoseconds kHundredMicroseconds{100'000};
+constexpr std::chrono::nanoseconds kFortyTwoNanoseconds{42};
+constexpr std::chrono::nanoseconds kMinusFiveSeconds{-5'000'000'000};
 constexpr std::chrono::seconds kFiveSeconds{5};
 
 class mock_component final : public datadog::component {
@@ -99,6 +113,18 @@ const datadog::field_view &find_field(const datadog::config_ref &ref, std::strin
 	}
 	ADD_FAILURE() << "field not found: " << name;
 	return ref.fields.front();
+}
+
+const datadog::config_value &param_value(const datadog::config_params &params,
+                                         std::string_view key) {
+	const auto found =
+	    std::ranges::find_if(params, [&key](const auto &entry) { return entry.first == key; });
+	if (found == params.end()) {
+		ADD_FAILURE() << "param not found: " << key;
+		static const datadog::config_value fallback;
+		return fallback;
+	}
+	return found->second;
 }
 
 } // namespace
@@ -417,4 +443,334 @@ TEST(PluginApiTest, CreateComponentFromParams) {
 	EXPECT_EQ(created->component_name(), "mock#0");
 	EXPECT_EQ(created->plugin_name(), "mock");
 	EXPECT_EQ(created->config().fields.size(), 8U);
+}
+
+TEST(ConfigGrammarTest, DocExampleParsesWithTypedValues) {
+	const std::string text =
+	    "# Daemon-wide settings (reserved section name \"core\").\n"
+	    "[core]\n"
+	    "log_level: info\n"
+	    "log_target: journald        # stderr | journald | file:<path> | syslog:<host>:<port>\n"
+	    "threads: 0                  # 0 = auto (hardware concurrency, capped)\n"
+	    "socket: /run/datadog/datadog.sock\n"
+	    "plugin_path: /usr/lib/datadog/plugins\n"
+	    "\n"
+	    "[foo]\n"
+	    "log_level: info\n"
+	    "foo_A: true\n"
+	    "foo_B: 42\n"
+	    "\n"
+	    "[bar]\n"
+	    "name: bar-prod              # optional explicit component name\n"
+	    "log_level: warning\n"
+	    "bar_A: https://example.org\n"
+	    "bar_B: 20s\n"
+	    "\n"
+	    "[bar]\n"
+	    "name: bar-dev\n"
+	    "log_level: debug\n"
+	    "bar_A: http://localhost:1234\n"
+	    "bar_B: 1s\n";
+	const auto result = datadog::parse_config(text);
+	ASSERT_TRUE(result.has_value()) << datadog::to_string(result.error());
+	const datadog::config_tree &tree = *result;
+	ASSERT_EQ(tree.core.size(), 5U);
+	EXPECT_EQ(tree.core.at(0).first, "log_level");
+	EXPECT_EQ(std::get<std::string>(tree.core.at(0).second), "info");
+	EXPECT_EQ(std::get<std::string>(tree.core.at(1).second), "journald");
+	EXPECT_EQ(std::get<std::int64_t>(tree.core.at(2).second), 0);
+	EXPECT_EQ(std::get<std::string>(tree.core.at(3).second), "/run/datadog/datadog.sock");
+	EXPECT_EQ(std::get<std::string>(tree.core.at(4).second), "/usr/lib/datadog/plugins");
+	ASSERT_EQ(tree.sections.size(), 3U);
+	EXPECT_EQ(tree.sections.at(0).plugin, "foo");
+	EXPECT_EQ(tree.sections.at(0).component_name, "foo#0");
+	EXPECT_EQ(std::get<bool>(param_value(tree.sections.at(0).params, "foo_A")), true);
+	EXPECT_EQ(std::get<std::int64_t>(param_value(tree.sections.at(0).params, "foo_B")), 42);
+	EXPECT_EQ(tree.sections.at(1).component_name, "bar-prod");
+	EXPECT_EQ(tree.sections.at(2).component_name, "bar-dev");
+	// The reserved `name` parameter is consumed by the parser, not passed to the plugin config.
+	const auto name_count = std::ranges::count_if(
+	    tree.sections.at(1).params, [](const auto &entry) { return entry.first == "name"; });
+	EXPECT_EQ(name_count, 0);
+	const auto &endpoint =
+	    std::get<boost::urls::url>(param_value(tree.sections.at(1).params, "bar_A"));
+	EXPECT_EQ(std::string(endpoint.buffer()), "https://example.org");
+	EXPECT_EQ(std::get<std::chrono::nanoseconds>(param_value(tree.sections.at(1).params, "bar_B")),
+	          std::chrono::nanoseconds{20'000'000'000});
+	EXPECT_EQ(std::get<std::chrono::nanoseconds>(param_value(tree.sections.at(2).params, "bar_B")),
+	          std::chrono::nanoseconds{1'000'000'000});
+}
+
+TEST(ConfigGrammarTest, AutoComponentNamesArePluginHashIndex) {
+	const auto result = datadog::parse_config("[bar]\na: 1\n[bar]\nb: 2\n[foo]\nc: 3\n");
+	ASSERT_TRUE(result.has_value()) << datadog::to_string(result.error());
+	ASSERT_EQ(result->sections.size(), 3U);
+	EXPECT_EQ(result->sections.at(0).component_name, "bar#0");
+	EXPECT_EQ(result->sections.at(1).component_name, "bar#1");
+	EXPECT_EQ(result->sections.at(2).component_name, "foo#0");
+}
+
+TEST(ConfigGrammarTest, EmptyFileIsAnEmptyTree) {
+	const auto empty = datadog::parse_config("");
+	ASSERT_TRUE(empty.has_value());
+	EXPECT_TRUE(empty->core.empty());
+	EXPECT_TRUE(empty->sections.empty());
+	const auto comments_only = datadog::parse_config("# nothing\n# here\n");
+	ASSERT_TRUE(comments_only.has_value());
+	EXPECT_TRUE(comments_only->sections.empty());
+}
+
+TEST(ConfigGrammarTest, ScalarValuesAreTyped) {
+	const auto check = [](std::string_view text, const datadog::config_value &expected) {
+		const auto parsed = datadog::parse_value(text);
+		ASSERT_TRUE(parsed.has_value()) << text << ": " << datadog::to_string(parsed.error());
+		EXPECT_EQ(*parsed, expected) << text;
+	};
+	check("true", datadog::config_value{true});
+	check("false", datadog::config_value{false});
+	check("42", datadog::config_value{kAnswer});
+	check("-17", datadog::config_value{kNegativeSeventeen});
+	check("1.5", datadog::config_value{kOnePointFive});
+	check("1.", datadog::config_value{1.0});
+	check("20s", datadog::config_value{kTwentySeconds});
+	check("1500ms", datadog::config_value{kOneAndHalfSeconds});
+	check("2m", datadog::config_value{kTwoMinutes});
+	check("1h", datadog::config_value{kOneHour});
+	check("100us", datadog::config_value{kHundredMicroseconds});
+	check("42ns", datadog::config_value{kFortyTwoNanoseconds});
+	check("-5s", datadog::config_value{kMinusFiveSeconds});
+	check("https://example.org/path#frag",
+	      datadog::config_value{boost::urls::url{"https://example.org/path#frag"}});
+	check("http://localhost:1234",
+	      datadog::config_value{boost::urls::url{"http://localhost:1234"}});
+	check("hello", datadog::config_value{std::string{"hello"}});
+	check("localhost:1234", datadog::config_value{std::string{"localhost:1234"}});
+	check(R"("quoted string")", datadog::config_value{std::string{"quoted string"}});
+	check(R"("a\nb")", datadog::config_value{std::string{"a\nb"}});
+	check("  20s  # trailing comment\n", datadog::config_value{kTwentySeconds});
+}
+
+TEST(ConfigGrammarTest, ArraysAreFlatScalarLists) {
+	const auto parsed = datadog::parse_value("[1, 2, 3]");
+	ASSERT_TRUE(parsed.has_value()) << datadog::to_string(parsed.error());
+	const auto &array = std::get<datadog::config_array>(*parsed);
+	ASSERT_EQ(array.size(), 3U);
+	EXPECT_EQ(std::get<std::int64_t>(array.at(0)), 1);
+	EXPECT_EQ(std::get<std::int64_t>(array.at(2)), 3);
+	const auto empty = datadog::parse_value("[]");
+	ASSERT_TRUE(empty.has_value());
+	EXPECT_TRUE(std::get<datadog::config_array>(*empty).empty());
+	const auto mixed = datadog::parse_value("[\"a\", true, 20s, https://x.y]");
+	ASSERT_TRUE(mixed.has_value()) << datadog::to_string(mixed.error());
+	const auto &elements = std::get<datadog::config_array>(*mixed);
+	ASSERT_EQ(elements.size(), 4U);
+	EXPECT_EQ(std::get<std::string>(elements.at(0)), "a");
+	EXPECT_EQ(std::get<bool>(elements.at(1)), true);
+	EXPECT_EQ(std::get<std::chrono::nanoseconds>(elements.at(2)),
+	          std::chrono::nanoseconds{20'000'000'000});
+	EXPECT_EQ(std::string(std::get<boost::urls::url>(elements.at(3)).buffer()), "https://x.y");
+}
+
+TEST(ConfigGrammarTest, HashCommentRules) {
+	const auto parsed = datadog::parse_config(
+	    "# full-line comment\n"
+	    "[foo] # comment after header\n"
+	    "a: 1 # inline comment\n"
+	    "b: http://host/p#frag\n" // '#' inside a bare token is part of the token
+	    "c: \"a#b\"\n");
+	ASSERT_TRUE(parsed.has_value()) << datadog::to_string(parsed.error());
+	ASSERT_EQ(parsed->sections.size(), 1U);
+	const auto &params = parsed->sections.at(0).params;
+	ASSERT_EQ(params.size(), 3U);
+	EXPECT_EQ(std::get<std::int64_t>(params.at(0).second), 1);
+	EXPECT_EQ(std::string(std::get<boost::urls::url>(params.at(1).second).buffer()),
+	          "http://host/p#frag");
+	EXPECT_EQ(std::get<std::string>(params.at(2).second), "a#b");
+}
+
+TEST(ConfigGrammarTest, SyntaxErrorsReportLineAndColumn) {
+	const auto missing_colon = datadog::parse_config("[foo]\nbar: 1\nbaz");
+	ASSERT_FALSE(missing_colon.has_value());
+	EXPECT_EQ(missing_colon.error().line, 3U);
+	EXPECT_EQ(missing_colon.error().column, 4U);
+	EXPECT_NE(datadog::to_string(missing_colon.error()).find("expecting"), std::string::npos);
+
+	const auto unterminated_header = datadog::parse_config("[foo");
+	ASSERT_FALSE(unterminated_header.has_value());
+	EXPECT_EQ(unterminated_header.error().line, 1U);
+	EXPECT_EQ(unterminated_header.error().column, 5U);
+
+	const auto trailing = datadog::parse_config("[foo]\na: 1\n123\n");
+	ASSERT_FALSE(trailing.has_value());
+	EXPECT_EQ(trailing.error().line, 3U);
+	EXPECT_EQ(trailing.error().column, 1U);
+	EXPECT_NE(trailing.error().message.find("trailing"), std::string::npos);
+
+	const auto bad_array = datadog::parse_value("[1, 2");
+	ASSERT_FALSE(bad_array.has_value());
+	EXPECT_NE(bad_array.error().message.find("']'"), std::string::npos);
+
+	const auto unterminated = datadog::parse_value("\"abc");
+	ASSERT_FALSE(unterminated.has_value());
+	EXPECT_NE(unterminated.error().message.find("unterminated"), std::string::npos);
+
+	const auto bad_escape = datadog::parse_value(R"("a\qb")");
+	ASSERT_FALSE(bad_escape.has_value());
+	EXPECT_NE(bad_escape.error().message.find("escape"), std::string::npos);
+
+	const auto empty = datadog::parse_value("   ");
+	ASSERT_FALSE(empty.has_value());
+}
+
+TEST(ConfigGrammarTest, DuplicateKeysAndSectionsAreErrors) {
+	const auto dup_key = datadog::parse_config("[foo]\na: 1\na: 2\n");
+	ASSERT_FALSE(dup_key.has_value());
+	EXPECT_EQ(dup_key.error().line, 3U);
+	EXPECT_EQ(dup_key.error().column, 1U);
+	EXPECT_NE(dup_key.error().message.find("duplicate key 'a'"), std::string::npos);
+
+	const auto dup_core = datadog::parse_config("[core]\nx: 1\n[core]\ny: 2\n");
+	ASSERT_FALSE(dup_core.has_value());
+	EXPECT_EQ(dup_core.error().line, 3U);
+	EXPECT_NE(dup_core.error().message.find("duplicate [core]"), std::string::npos);
+
+	const auto dup_name = datadog::parse_config("[bar]\nname: x\n[bar]\nname: x\n");
+	ASSERT_FALSE(dup_name.has_value());
+	EXPECT_EQ(dup_name.error().line, 3U);
+	EXPECT_NE(dup_name.error().message.find("duplicate component name 'x'"), std::string::npos);
+
+	// First [bar] gets the auto name bar#0; the second one explicitly claims bar#0.
+	const auto auto_collision = datadog::parse_config("[bar]\na: 1\n[bar]\nname: bar#0\n");
+	ASSERT_FALSE(auto_collision.has_value());
+	EXPECT_EQ(auto_collision.error().line, 3U);
+	EXPECT_NE(auto_collision.error().message.find("duplicate component name 'bar#0'"),
+	          std::string::npos);
+
+	const auto bad_name = datadog::parse_config("[bar]\nname: 42\n");
+	ASSERT_FALSE(bad_name.has_value());
+	EXPECT_EQ(bad_name.error().line, 2U);
+	EXPECT_NE(bad_name.error().message.find("must be a string"), std::string::npos);
+}
+
+TEST(ConfigGrammarTest, OutOfRangeNumbersAreErrors) {
+	const auto big_int = datadog::parse_value("99999999999999999999999");
+	ASSERT_FALSE(big_int.has_value());
+	EXPECT_NE(big_int.error().message.find("integer out of range"), std::string::npos);
+
+	const auto big_duration = datadog::parse_value("9223372036854775807h");
+	ASSERT_FALSE(big_duration.has_value());
+	EXPECT_NE(big_duration.error().message.find("duration out of range"), std::string::npos);
+
+	const auto big_real = datadog::parse_value(std::string(400, '9') + ".5");
+	ASSERT_FALSE(big_real.has_value());
+	EXPECT_NE(big_real.error().message.find("real out of range"), std::string::npos);
+}
+
+TEST(ConfigGrammarTest, ToStringRoundTripsThroughTheGrammar) {
+	const std::vector<datadog::config_value> values{
+	    datadog::config_value{true},
+	    datadog::config_value{std::int64_t{-3}},
+	    datadog::config_value{1.5},
+	    datadog::config_value{std::chrono::nanoseconds{20'000'000'000}},
+	    datadog::config_value{boost::urls::url{"https://example.org/x#y"}},
+	    datadog::config_value{std::string{"hello world"}},
+	    datadog::config_value{datadog::config_array{
+	        std::int64_t{1},
+	        std::string{"two"},
+	        std::chrono::nanoseconds{3'000'000'000},
+	    }},
+	};
+	for (const auto &value : values) {
+		const std::string text = datadog::to_string(value);
+		const auto reparsed = datadog::parse_value(text);
+		ASSERT_TRUE(reparsed.has_value()) << text << ": " << datadog::to_string(reparsed.error());
+		EXPECT_EQ(datadog::to_string(*reparsed), text);
+	}
+}
+
+TEST(ConfigGrammarTest, OccurrenceIndexCountsNamedSectionsToo) {
+	// doc 06: n is the 0-based occurrence of the plugin in the FILE, named or not.
+	const auto result =
+	    datadog::parse_config("[bar]\nname: production\n[bar]\na: 1\n[bar]\nb: 2\n");
+	ASSERT_TRUE(result.has_value()) << datadog::to_string(result.error());
+	ASSERT_EQ(result->sections.size(), 3U);
+	EXPECT_EQ(result->sections.at(0).component_name, "production");
+	EXPECT_EQ(result->sections.at(1).component_name, "bar#1");
+	EXPECT_EQ(result->sections.at(2).component_name, "bar#2");
+	// An explicit name colliding with a later auto name is still a duplicate.
+	const auto collision = datadog::parse_config("[bar]\nname: bar#1\n[bar]\na: 1\n");
+	ASSERT_FALSE(collision.has_value());
+	EXPECT_NE(collision.error().message.find("duplicate component name 'bar#1'"),
+	          std::string::npos);
+}
+
+TEST(ConfigGrammarTest, SubnormalRealsRoundTrip) {
+	// std::stod would throw out_of_range on underflow; the grammar must accept representable
+	// subnormals so that to_string() output always re-parses (doc 03).
+	const datadog::config_value denormal{std::numeric_limits<double>::denorm_min()};
+	const std::string text = datadog::to_string(denormal);
+	const auto reparsed = datadog::parse_value(text);
+	ASSERT_TRUE(reparsed.has_value()) << text << ": " << datadog::to_string(reparsed.error());
+	EXPECT_EQ(*reparsed, denormal);
+	// But genuine overflow is still an error.
+	const auto huge = datadog::parse_value(std::string(400, '9') + ".5");
+	ASSERT_FALSE(huge.has_value());
+	EXPECT_NE(huge.error().message.find("real out of range"), std::string::npos);
+}
+
+TEST(ConfigGrammarTest, UrlsInArraysKeepTheirTypeAndDelimiters) {
+	// IPv6 host: ']' inside the URL must not close the array.
+	const auto ipv6 = datadog::parse_value("[http://[::1]:8126]");
+	ASSERT_TRUE(ipv6.has_value()) << datadog::to_string(ipv6.error());
+	const auto &ipv6_elements = std::get<datadog::config_array>(*ipv6);
+	ASSERT_EQ(ipv6_elements.size(), 1U);
+	EXPECT_EQ(std::string(std::get<boost::urls::url>(ipv6_elements.at(0)).buffer()),
+	          "http://[::1]:8126");
+	// Comma-separated URLs are two elements.
+	const auto two = datadog::parse_value("[https://a.example, http://b.example]");
+	ASSERT_TRUE(two.has_value()) << datadog::to_string(two.error());
+	EXPECT_EQ(std::get<datadog::config_array>(*two).size(), 2U);
+	// A quoted URL element keeps the URL type, so URLs containing ',' survive re-parsing.
+	const auto quoted = datadog::parse_value(R"(["https://example.org/a,b"])");
+	ASSERT_TRUE(quoted.has_value()) << datadog::to_string(quoted.error());
+	const auto &quoted_elements = std::get<datadog::config_array>(*quoted);
+	ASSERT_EQ(quoted_elements.size(), 1U);
+	EXPECT_EQ(std::string(std::get<boost::urls::url>(quoted_elements.at(0)).buffer()),
+	          "https://example.org/a,b");
+	// to_string quotes such URL elements, and the output re-parses to the same value.
+	const datadog::config_value with_comma_url{
+	    datadog::config_array{boost::urls::url{"https://example.org/a,b"}}};
+	const std::string text = datadog::to_string(with_comma_url);
+	EXPECT_EQ(text, R"(["https://example.org/a,b"])");
+	const auto reparsed = datadog::parse_value(text);
+	ASSERT_TRUE(reparsed.has_value()) << text << ": " << datadog::to_string(reparsed.error());
+	EXPECT_EQ(*reparsed, with_comma_url);
+}
+
+TEST(ConfigGrammarTest, MinNanosecondsDurationRoundTrips) {
+	// nanoseconds::min() is -9223372036854775808ns: the magnitude bound must be sign-aware.
+	const datadog::config_value minimum{std::chrono::nanoseconds::min()};
+	const std::string text = datadog::to_string(minimum);
+	EXPECT_EQ(text, "-9223372036854775808ns");
+	const auto reparsed = datadog::parse_value(text);
+	ASSERT_TRUE(reparsed.has_value()) << text << ": " << datadog::to_string(reparsed.error());
+	EXPECT_EQ(*reparsed, minimum);
+	// One nanosecond more negative is out of range.
+	const auto too_small = datadog::parse_value("-9223372036854775809ns");
+	ASSERT_FALSE(too_small.has_value());
+	EXPECT_NE(too_small.error().message.find("duration out of range"), std::string::npos);
+}
+
+TEST(ConfigGrammarTest, UrlLookingStringsInArraysStayStrings) {
+	// A string element that looks like a URL must round-trip as a STRING, not as a URL.
+	const datadog::config_value url_like_string{
+	    datadog::config_array{std::string{"https://example.org"}}};
+	const std::string text = datadog::to_string(url_like_string);
+	const auto reparsed = datadog::parse_value(text);
+	ASSERT_TRUE(reparsed.has_value()) << text << ": " << datadog::to_string(reparsed.error());
+	EXPECT_EQ(*reparsed, url_like_string);
+	const auto &elements = std::get<datadog::config_array>(*reparsed);
+	ASSERT_EQ(elements.size(), 1U);
+	EXPECT_TRUE(std::holds_alternative<std::string>(elements.at(0)));
+	// While a real URL element with a ',' still round-trips as a URL (previous test).
 }

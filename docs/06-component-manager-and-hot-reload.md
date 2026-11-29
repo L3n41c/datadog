@@ -113,6 +113,9 @@ failure is reported.
 - Otherwise the component name is `<plugin>#<n>`, `n` = 0-based occurrence of that plugin in
   the file. Example: the two `[bar]` sections without `name` become `bar#0` and `bar#1`.
 - Component names are unique across the whole config; a collision is a config error.
+- `parse_config` (doc 03) derives the name and stores it in `config_section::component_name`
+  (removing the `name` parameter from `params`), and already rejects collisions with
+  line/column — the manager only consumes `component_name`.
 
 ## Hot reload example
 
