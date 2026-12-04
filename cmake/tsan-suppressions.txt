@@ -1,0 +1,21 @@
+# ThreadSanitizer suppressions (used by the dev-tsan test preset via TSAN_OPTIONS).
+#
+# Known false positive, objectively inapplicable to our code: Boost.Log's asynchronous sink
+# queues hand log records from the emitting thread to the feeding thread through
+# boost::log::aux::threadsafe_queue and boost::intrusive_ptr, whose reference counting uses
+# boost::atomic — inline assembly on x86 that ThreadSanitizer cannot instrument. TSan therefore
+# reports races on the record/attribute payload handoff even though it is correctly
+# synchronized.
+#
+# The patterns name the exact payload/queue/allocator symbols involved in that handoff
+# (intrusive_ptr refcount ops, threadsafe_queue nodes, record_view public_data,
+# attribute_value storage/teardown, stateless_allocator/attribute::impl allocation) — not all
+# of boost::log — so a genuine data race in project code (namespace datadog) is still reported:
+# verified locally with a control race in datadog:: that TSan still flags.
+race:*intrusive_ptr*
+race:*threadsafe_queue*
+race:*asynchronous_sink*run*
+race:*record_view*public_data*
+race:*attribute_value*
+race:*stateless_allocator*
+race:*attribute::impl*

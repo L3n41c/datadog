@@ -10,7 +10,7 @@ include/datadog/               public headers of the core library (Doxygen-docum
   config_grammar.hpp           Boost.Spirit X3 grammar for the config file and single values
   plugin_registry.hpp          Boost.Dll wrapper (load/release, refcounting)
   component_manager.hpp        doc 06
-  logging.hpp                  severity, make_component_logger, sink setup (doc 04)
+  logging.hpp                  log_target parsing, start/stop_logging sinks, make_component_logger (doc 04)
   ipc.hpp                      protocol types (request/response), command interface
   version.h.in                 (existing) generated version header
 src/
@@ -18,6 +18,8 @@ src/
     CMakeLists.txt
     config.cpp  plugin_api.cpp  config_grammar.cpp  plugin_registry.cpp
     component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
+    detail/make_shared.hpp         boost::make_shared wrapper, isolated for misc-include-cleaner
+    detail/log_formatters.hpp      lambda record formatters + attribute extraction helpers
   datadogd/                    daemon executable (main.cpp + daemon wiring)
   datadogctl/                  CLI executable (main.cpp + command implementations)
   plugins/
@@ -85,6 +87,24 @@ primary design.
 - `cmake/cfi-ignorelist.txt` limits `cfi-unrelated-cast` exceptions to libstdc++'s
   `__aligned_buffer::_M_ptr` (raw storage before construction) and Boost.JSON's
   `default_resource::get` (singleton storage from the uninstrumented vcpkg library).
-  The same missing metadata requires `cfi-nvcall` and `cfi-vcall` exceptions for
-  `boost::container::pmr::memory_resource`. All other types retain these call checks;
-  indirect call checks and cross-DSO CFI remain enabled.
+  The same missing metadata requires `cfi-nvcall`/`cfi-vcall` exceptions, scoped by
+  **call-site source file** (never by type, so project-created objects keep the check):
+  `boost::container::pmr::memory_resource` by type for its allocator calls, and
+  `bits/shared_ptr_base.h`, `boost/smart_ptr/detail/*`,
+  `boost/asio/detail/impl/service_registry.ipp` for the shared_ptr control blocks and asio
+  service objects allocated inside the uninstrumented vcpkg libraries. All other types retain
+  these call checks; indirect call checks and cross-DSO CFI remain enabled.
+- `cmake/tsan-suppressions.txt` names the exact Boost.Log symbols of the asynchronous-sink
+  queue handoff whose synchronization uses uninstrumented `boost::atomic` inline assembly
+  (`intrusive_ptr` refcount swap/bool/release, `record_view::public_data::destroy`,
+  `attribute_value` dispatch/teardown, `threadsafe_queue` node deallocation) — a genuine
+  `datadog::` race is still reported (verified with a control race).
+- The `dev-msan` preset adds `-fno-sanitize-memory-use-after-dtor` and the binaries call
+  `std::_Exit` at the end of `main` only when compiled under MSan: with vcpkg's uninstrumented
+  libboost_log, Boost.Exception's static `exception_ptr` objects report
+  use-of-uninitialized-value at load (`copy_boost_exception`, fixed by the flag) and at exit
+  (`sp_counted_base::destroy`, reading memory written by the uninstrumented library) — known
+  false positives of uninstrumented dependencies, which MSan cannot suppress (it has no
+  suppression mechanism for uninit reports). Skipping static destruction avoids the exit-path
+  one while `MSAN_OPTIONS=halt_on_error=1` stays strict for every genuine report during
+  execution, so the smoke tests keep real MSan coverage.
