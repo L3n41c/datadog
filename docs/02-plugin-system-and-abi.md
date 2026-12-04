@@ -94,10 +94,37 @@ Loading a plugin:
 namespace dll = boost::dll;
 dll::shared_library lib(path, dll::load_mode::append_decorations);  // "foo" -> libfoo.so
 auto descriptor = dll::import_symbol<const plugin_descriptor>(lib, "kDatadogPlugin");
-// import_symbol returns a refcounted handle that keeps the library loaded
-// until the handle is destroyed.
+// For an object type T, import_symbol returns std::shared_ptr<T>: a refcounted
+// handle that keeps the library loaded until the last copy of the handle is
+// destroyed — no raw pointer involved.
 if (descriptor->abi_version != kPluginAbiVersion) → reject with a clear error.
 ```
+
+Concrete implementation notes (`include/datadog/plugin_registry.hpp`, `src/core/plugin_registry.cpp`):
+
+- The plugin name comes from the config file, so `load()` rejects any name outside `[A-Za-z0-9_-]`
+  (`plugin_error_code::invalid_name`) — `lib<name>.so` can never escape the plugin directory.
+- Trust boundary (CWE-829 hardening): before `dlopen`, `load()` rejects a library that is a
+  symlink or whose file or parent directory is writable by group/other
+  (`plugin_error_code::untrusted_location`). In production the plugin directory is root-owned
+  (installed by the package) and the config file that selects the search path is root-owned
+  too, so only root can plant or replace a plugin — the same trust model as system plugin
+  directories (`/usr/lib/...`). Note: loading plugins by design means no cryptographic
+  signature check; that trust model is documented here and accepted at the design level.
+- Failures are reported as `plugin_error{code, message}` with `code` one of `invalid_name`,
+  `not_found`, `load_failed`, `missing_descriptor` (the .so exists but does not export
+  `kDatadogPlugin`), `abi_mismatch`, `name_mismatch` (the descriptor's `name` differs from the
+  requested plugin name). A rejected load leaves the registry unchanged and unloads the library.
+- The library file is located with `shared_library::decorate(dir / name)` (→ `lib<name>.so` on
+  Linux) and loaded as-is with `load_mode::default_mode` (the path is already decorated, so
+  `append_decorations` would try `lib<name>.so.so` first); `load()` uses the `std::error_code`
+  overload, `has("kDatadogPlugin")` guards `import_symbol`, so no exception escapes `load()`.
+  A failed `exists()` probe (e.g. permission denied) is a `load_failed` error, not a silent
+  "absent" — otherwise a higher-priority directory could be bypassed in favor of a
+  lower-priority plugin.
+- The registry stores the refcounted handle in its map; `release()` erases the map entry, and
+  `dlclose` happens only when the last handle copy (the registry's plus the ones held by live
+  components) is destroyed.
 
 Unloading: `shared_library::unload()` does not call `dlclose` immediately if other
 `shared_library` objects still reference the same library — Boost.Dll keeps an internal
@@ -117,11 +144,13 @@ Safety rules for plugin authors (enforced by review, not by the loader):
 
 ## Plugin discovery
 
-The plugin directory is resolved in this order:
+`plugin_registry::resolve_search_path(const config_params &core)` resolves the search path in
+this order:
 
 1. `plugin_path` key of the reserved `[core]` section of the config file (colon-separated list);
 1. `DATADOG_PLUGIN_PATH` environment variable (colon-separated list);
-1. compiled-in default: `<install-prefix>/lib/datadog/plugins`.
+1. compiled-in default `datadog::kDefaultPluginDir` = `<install-prefix>/lib/datadog/plugins`
+   (generated `include/datadog/paths.h`).
 
 A plugin named `foo` is loaded from the first directory containing `libfoo.so`.
 

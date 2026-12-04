@@ -43,6 +43,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/include/datadog/version.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/include/datadog/version.h" @ONLY)
 
+# Compiled-in default plugin directory (doc 02): <install-prefix>/lib/datadog/plugins.
+set(DATADOG_DEFAULT_PLUGIN_DIR "${CMAKE_INSTALL_PREFIX}/lib/datadog/plugins")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/include/datadog/paths.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/include/datadog/paths.h" @ONLY)
+
 # Build-time version header check: runs Version.cmake in script mode on every build.
 # configure_file() inside the script only updates the timestamp when content changes, so dependent
 # files are recompiled only when the version actually differs.
@@ -166,7 +171,10 @@ if(BUILD_TESTING AND DATADOG_BUILD_GTESTS)
         test_log_forwarder
         test_log_receiver_journald
         test_log_receiver_syslog
-        test_log_receiver_file)
+        test_log_receiver_file
+        test_plugin
+        test_plugin_bad_abi
+        test_plugin_no_descriptor)
 endif()
 
 # --- Make all targets depend on version header regeneration ---
