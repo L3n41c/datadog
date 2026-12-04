@@ -3,7 +3,8 @@
 # libdatadog_core.so: shared core library linked by datadogd, datadogctl and every plugin (doc 08).
 # Public symbols are exported with DATADOG_API; everything else is hidden.
 
-add_library(datadog_core SHARED core.cpp config.cpp config_grammar.cpp logging.cpp plugin_api.cpp)
+add_library(datadog_core SHARED core.cpp config.cpp config_grammar.cpp logging.cpp plugin_api.cpp
+                                plugin_registry.cpp)
 add_library(Datadog::core ALIAS datadog_core)
 
 target_compile_definitions(datadog_core PRIVATE DATADOG_CORE_BUILD)
@@ -45,5 +46,26 @@ if(BUILD_TESTING AND DATADOG_BUILD_GTESTS)
     target_link_libraries(test_datadog_core PRIVATE GTest::gtest_main Datadog::core)
     # So the test can include the internal detail/ headers (e.g. detail/dev_log_backend.hpp).
     target_include_directories(test_datadog_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    # Test plugin shared libraries loaded by the plugin_registry tests (doc 02). Built into this
+    # directory, next to test_datadog_core, which locates them via its own executable path.
+    set(DATADOG_TEST_PLUGINS test_plugin test_plugin_bad_abi test_plugin_no_descriptor)
+    foreach(plugin ${DATADOG_TEST_PLUGINS})
+        if(${plugin} STREQUAL "test_plugin_no_descriptor")
+            set(PLUGIN_SOURCE testing/test_plugin_no_descriptor.cpp)
+        else()
+            set(PLUGIN_SOURCE testing/test_plugin.cpp)
+        endif()
+        add_library(${plugin} SHARED "${PLUGIN_SOURCE}")
+        target_link_libraries(${plugin} PRIVATE Datadog::core)
+        set_target_properties(
+            ${plugin}
+            PROPERTIES PREFIX "lib"
+                       CXX_VISIBILITY_PRESET hidden
+                       VISIBILITY_INLINES_HIDDEN ON)
+    endforeach()
+    target_compile_definitions(test_plugin_bad_abi PRIVATE TEST_PLUGIN_BAD_ABI)
+    add_dependencies(test_datadog_core ${DATADOG_TEST_PLUGINS})
+
     gtest_discover_tests(test_datadog_core DISCOVERY_MODE PRE_TEST)
 endif()

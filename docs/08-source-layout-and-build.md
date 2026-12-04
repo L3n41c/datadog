@@ -13,6 +13,7 @@ include/datadog/               public headers of the core library (Doxygen-docum
   logging.hpp                  log_target parsing, start/stop_logging sinks, make_component_logger (doc 04)
   ipc.hpp                      protocol types (request/response), command interface
   version.h.in                 (existing) generated version header
+  paths.h.in                   generated install-paths header (default plugin dir, doc 02)
 src/
   core/                        target datadog_core → libdatadog_core.so (shared by all)
     CMakeLists.txt
@@ -20,6 +21,7 @@ src/
     component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
     detail/make_shared.hpp         boost::make_shared wrapper, isolated for misc-include-cleaner
     detail/log_formatters.hpp      lambda record formatters + attribute extraction helpers
+    testing/                       test plugin .so sources loaded by the plugin_registry tests
   datadogd/                    daemon executable (main.cpp + daemon wiring)
   datadogctl/                  CLI executable (main.cpp + command implementations)
   plugins/
