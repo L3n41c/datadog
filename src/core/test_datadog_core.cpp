@@ -5,7 +5,9 @@
 #include <datadog/config_grammar.hpp>
 #include <datadog/core.hpp>
 #include <datadog/logging.hpp>
+#include <datadog/paths.h>
 #include <datadog/plugin_api.hpp>
+#include <datadog/plugin_registry.hpp>
 #include <datadog/severity.hpp>
 #include <datadog/version.h>
 
@@ -22,6 +24,7 @@
 #include "detail/dev_log_backend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -30,15 +33,22 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ratio>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
+
+// geteuid() for the root skip in
+// PluginRegistryTest.UnreadableSearchDirectoryIsALoadErrorNotNotFound; glibc declares it via bits
+// headers, hence the local NOLINT (misc-include-cleaner). NOLINTNEXTLINE(misc-include-cleaner)
+#include <unistd.h>
 
 namespace {
 
@@ -1183,4 +1193,358 @@ TEST(LoggingTest, FileTargetRejectsRelativePaths) {
 	const auto started = datadog::start_logging(config);
 	ASSERT_FALSE(started.has_value());
 	EXPECT_NE(started.error().find("absolute"), std::string::npos);
+}
+
+namespace {
+
+// Directory of the test plugin .so files: they are built next to the test executable.
+std::filesystem::path test_plugin_dir() {
+	std::error_code err_code;
+	const auto exe = std::filesystem::canonical("/proc/self/exe", err_code);
+	return err_code ? std::filesystem::current_path() : exe.parent_path();
+}
+
+bool maps_contain(std::string_view needle) {
+	std::ifstream maps{"/proc/self/maps"};
+	std::string line;
+	while (std::getline(maps, line)) {
+		if (line.contains(needle)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Loads a plugin or fails the test with the load error message.
+[[nodiscard]] std::shared_ptr<const datadog::plugin_descriptor>
+must_load(datadog::plugin_registry &registry, std::string_view name) {
+	const auto handle = registry.load(name);
+	if (!handle) {
+		ADD_FAILURE() << datadog::to_string(handle.error());
+		return nullptr;
+	}
+	return *handle;
+}
+
+constexpr std::string_view kGoodPlugin = "test_plugin";
+constexpr std::string_view kBadAbiPlugin = "test_plugin_bad_abi";
+constexpr std::string_view kNoDescriptorPlugin = "test_plugin_no_descriptor";
+
+} // namespace
+
+TEST(PluginErrorTest, ToStringContainsCodeAndMessage) {
+	const datadog::plugin_error error{
+	    .code = datadog::plugin_error_code::abi_mismatch,
+	    .message = "version 2 != 1",
+	};
+	const auto text = datadog::to_string(error);
+	EXPECT_NE(text.find("abi_mismatch"), std::string::npos);
+	EXPECT_NE(text.find("version 2 != 1"), std::string::npos);
+	EXPECT_EQ(datadog::to_string(datadog::plugin_error_code::not_found), "not_found");
+}
+
+TEST(PluginNameValidationTest, ValidatesCharset) {
+	EXPECT_TRUE(datadog::is_valid_plugin_name("foo"));
+	EXPECT_TRUE(datadog::is_valid_plugin_name("log_receiver_file-2"));
+	EXPECT_FALSE(datadog::is_valid_plugin_name(""));
+	EXPECT_FALSE(datadog::is_valid_plugin_name("a/b"));
+	EXPECT_FALSE(datadog::is_valid_plugin_name("../x"));
+	EXPECT_FALSE(datadog::is_valid_plugin_name("a b"));
+	EXPECT_FALSE(datadog::is_valid_plugin_name("a.so"));
+}
+
+TEST(PluginRegistryPathTest, CorePluginPathWinsAndSplitsOnColons) {
+	const datadog::config_params core{
+	    {"plugin_path", std::string{"/opt/a:/opt/b:"}},
+	    {"log_level", std::string{"debug"}},
+	};
+	const auto resolved =
+	    datadog::plugin_registry::resolve_search_path(core, std::string_view{"/env/x"});
+	ASSERT_EQ(resolved.size(), 2U);
+	EXPECT_EQ(resolved.at(0), std::filesystem::path{"/opt/a"});
+	EXPECT_EQ(resolved.at(1), std::filesystem::path{"/opt/b"});
+}
+
+TEST(PluginRegistryPathTest, EnvironmentValueIsUsedWhenCoreHasNoPluginPath) {
+	const auto resolved =
+	    datadog::plugin_registry::resolve_search_path({}, std::string_view{"/env/x:/env/y"});
+	ASSERT_EQ(resolved.size(), 2U);
+	EXPECT_EQ(resolved.at(0), std::filesystem::path{"/env/x"});
+	EXPECT_EQ(resolved.at(1), std::filesystem::path{"/env/y"});
+}
+
+TEST(PluginRegistryPathTest, NonStringPluginPathFallsThroughToEnvironment) {
+	const datadog::config_params core{{"plugin_path", std::int64_t{42}}};
+	const auto resolved =
+	    datadog::plugin_registry::resolve_search_path(core, std::string_view{"/env/z"});
+	ASSERT_EQ(resolved.size(), 1U);
+	EXPECT_EQ(resolved.at(0), std::filesystem::path{"/env/z"});
+}
+
+TEST(PluginRegistryPathTest, EmptyEnvironmentValueFallsThroughToTheDefault) {
+	const auto resolved = datadog::plugin_registry::resolve_search_path({}, std::string_view{""});
+	ASSERT_EQ(resolved.size(), 1U);
+	EXPECT_EQ(resolved.at(0), std::filesystem::path{std::string{datadog::kDefaultPluginDir}});
+}
+
+TEST(PluginRegistryPathTest, NoEnvironmentValueUsesTheCompiledDefault) {
+	const auto resolved = datadog::plugin_registry::resolve_search_path({}, std::nullopt);
+	ASSERT_EQ(resolved.size(), 1U);
+	EXPECT_EQ(resolved.at(0), std::filesystem::path{std::string{datadog::kDefaultPluginDir}});
+}
+
+TEST(PluginRegistryPathTest, EnvironmentReadingOverloadReturnsANonEmptyPath) {
+	const auto resolved = datadog::plugin_registry::resolve_search_path({});
+	EXPECT_FALSE(resolved.empty());
+}
+
+TEST(PluginRegistryTest, LoadReturnsRefcountedDescriptorHandle) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto handle = must_load(registry, kGoodPlugin);
+	ASSERT_NE(handle, nullptr);
+	EXPECT_EQ(handle->name, kGoodPlugin);
+	EXPECT_EQ(handle->abi_version, datadog::kPluginAbiVersion);
+	EXPECT_TRUE(registry.is_loaded(kGoodPlugin));
+	EXPECT_EQ(registry.loaded_count(), 1U);
+	const auto schema = handle->describe_config();
+	ASSERT_EQ(schema.fields.size(), 3U); // log_level (base class) + enabled + count
+	EXPECT_EQ(schema.fields.at(0).name, "log_level");
+	EXPECT_EQ(schema.fields.at(1).name, "enabled");
+	EXPECT_EQ(schema.fields.at(2).name, "count");
+}
+
+TEST(PluginRegistryTest, LoadingTwiceSharesOneHandle) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto first = must_load(registry, kGoodPlugin);
+	const auto second = must_load(registry, kGoodPlugin);
+	ASSERT_NE(first, nullptr);
+	ASSERT_NE(second, nullptr);
+	EXPECT_EQ(first, second);
+	EXPECT_EQ(registry.loaded_count(), 1U);
+}
+
+TEST(PluginRegistryTest, ReleaseDropsTheRegistryHandle) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	{
+		const auto handle = must_load(registry, kGoodPlugin);
+		ASSERT_NE(handle, nullptr);
+		EXPECT_TRUE(maps_contain("libtest_plugin.so")); // dlopen happened
+		registry.release(kGoodPlugin);
+		EXPECT_FALSE(registry.is_loaded(kGoodPlugin));
+		EXPECT_EQ(registry.loaded_count(), 0U);
+		// The test still holds one handle copy: no dlclose yet, the library stays mapped.
+		EXPECT_TRUE(maps_contain("libtest_plugin.so"));
+	}
+	// When the last handle copy dies, Boost.Dll calls dlclose (doc 02). Whether the mapping then
+	// disappears depends on DF_1_NODELETE propagation (libsystemd, sanitizer runtimes), so it is
+	// not asserted here.
+}
+
+TEST(PluginRegistryTest, ReloadAfterFullReleaseWorks) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	{
+		const auto handle = must_load(registry, kGoodPlugin);
+		ASSERT_NE(handle, nullptr);
+		registry.release(kGoodPlugin);
+	}
+	const auto reloaded = must_load(registry, kGoodPlugin);
+	ASSERT_NE(reloaded, nullptr);
+	EXPECT_EQ(reloaded->name, kGoodPlugin);
+	EXPECT_EQ(registry.loaded_count(), 1U);
+}
+
+TEST(PluginRegistryTest, AbiMismatchIsRejected) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto result = registry.load(kBadAbiPlugin);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::abi_mismatch);
+	EXPECT_NE(datadog::to_string(result.error()).find("ABI"), std::string::npos);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, MissingDescriptorIsRejected) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto result = registry.load(kNoDescriptorPlugin);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::missing_descriptor);
+	EXPECT_NE(result.error().message.find(datadog::kPluginDescriptorSymbol), std::string::npos);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, DescriptorNameMismatchIsRejected) {
+	// A copy of libtest_plugin.so under another file name: the file is found, but the exported
+	// descriptor still says "test_plugin".
+	const auto dir = std::filesystem::temp_directory_path() / "datadog_test_name_mismatch";
+	std::filesystem::create_directories(dir);
+	std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+	                             std::filesystem::perm_options::replace);
+	std::filesystem::copy_file(test_plugin_dir() / "libtest_plugin.so", dir / "libother_name.so",
+	                           std::filesystem::copy_options::overwrite_existing);
+	datadog::plugin_registry registry({dir});
+	const auto result = registry.load("other_name");
+	std::filesystem::remove_all(dir);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::name_mismatch);
+	EXPECT_NE(result.error().message.find("test_plugin"), std::string::npos);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, UnknownPluginIsNotFound) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto result = registry.load("definitely_not_a_plugin_42");
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::not_found);
+	EXPECT_NE(result.error().message.find(test_plugin_dir().string()), std::string::npos);
+}
+
+TEST(PluginRegistryTest, InvalidNamesAreRejected) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	constexpr std::array<std::string_view, 5> invalid_names{
+	    "", "../escape", "a/b", "foo.so", "foo bar",
+	};
+	for (const auto name : invalid_names) {
+		const auto result = registry.load(name);
+		ASSERT_FALSE(result.has_value()) << name;
+		EXPECT_EQ(result.error().code, datadog::plugin_error_code::invalid_name) << name;
+	}
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, UnreadableSearchDirectoryIsALoadErrorNotNotFound) {
+	// A failed exists() probe (e.g. EACCES) must not be silently reported as not_found.
+	// Skipped when running as root: root bypasses directory permissions, so no probe error.
+	if (::geteuid() == 0) {
+		GTEST_SKIP() << "running as root: directory permissions are not enforced";
+	}
+	const auto dir = std::filesystem::temp_directory_path() / "datadog_test_unreadable_dir";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	std::filesystem::copy_file(test_plugin_dir() / "libtest_plugin.so", dir / "libtest_plugin.so",
+	                           std::filesystem::copy_options::overwrite_existing);
+	std::filesystem::permissions(dir, std::filesystem::perms::none,
+	                             std::filesystem::perm_options::replace);
+	datadog::plugin_registry registry({dir});
+	const auto result = registry.load(kGoodPlugin);
+	std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+	                             std::filesystem::perm_options::replace);
+	std::filesystem::remove_all(dir);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::load_failed);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, CorruptLibraryFileIsALoadFailure) {
+	const auto dir = std::filesystem::temp_directory_path() / "datadog_test_broken_plugin";
+	std::filesystem::create_directories(dir);
+	std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+	                             std::filesystem::perm_options::replace);
+	const auto broken = dir / "libtest_plugin_broken.so";
+	{
+		std::ofstream out{broken};
+		out << "not an ELF file";
+	}
+	datadog::plugin_registry registry({dir});
+	const auto result = registry.load("test_plugin_broken");
+	std::filesystem::remove_all(dir);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::load_failed);
+}
+
+TEST(PluginRegistryTest, WorldWritablePluginDirectoryIsRejected) {
+	const auto dir = std::filesystem::temp_directory_path() / "datadog_test_untrusted_dir";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	std::filesystem::copy_file(test_plugin_dir() / "libtest_plugin.so", dir / "libtest_plugin.so",
+	                           std::filesystem::copy_options::overwrite_existing);
+	// A directory writable by group/other would let any local user plant a plugin (CWE-829).
+	std::filesystem::permissions(dir,
+	                             std::filesystem::perms::owner_all |
+	                                 std::filesystem::perms::group_write |
+	                                 std::filesystem::perms::others_write,
+	                             std::filesystem::perm_options::replace);
+	datadog::plugin_registry registry({dir});
+	const auto result = registry.load(kGoodPlugin);
+	std::filesystem::remove_all(dir);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::untrusted_location);
+	EXPECT_NE(result.error().message.find("writable"), std::string::npos);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, WorldWritablePluginFileIsRejected) {
+	const auto dir = std::filesystem::temp_directory_path() / "datadog_test_untrusted_file";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+	                             std::filesystem::perm_options::replace);
+	const auto plugin = dir / "libtest_plugin.so";
+	std::filesystem::copy_file(test_plugin_dir() / "libtest_plugin.so", plugin,
+	                           std::filesystem::copy_options::overwrite_existing);
+	std::filesystem::permissions(plugin,
+	                             std::filesystem::perms::owner_all |
+	                                 std::filesystem::perms::group_write |
+	                                 std::filesystem::perms::others_write,
+	                             std::filesystem::perm_options::replace);
+	datadog::plugin_registry registry({dir});
+	const auto result = registry.load(kGoodPlugin);
+	std::filesystem::remove_all(dir);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::plugin_error_code::untrusted_location);
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, FirstSearchPathDirectoryWins) {
+	const std::filesystem::path nowhere = test_plugin_dir() / "no_such_dir";
+	datadog::plugin_registry registry({nowhere, test_plugin_dir()});
+	const auto handle = must_load(registry, kGoodPlugin);
+	ASSERT_NE(handle, nullptr);
+	datadog::plugin_registry empty_registry({nowhere});
+	const auto missing = empty_registry.load(kGoodPlugin);
+	ASSERT_FALSE(missing.has_value());
+	EXPECT_EQ(missing.error().code, datadog::plugin_error_code::not_found);
+}
+
+TEST(PluginRegistryTest, ReleaseOfUnknownPluginIsANoOp) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	registry.release("never_loaded");
+	EXPECT_EQ(registry.loaded_count(), 0U);
+}
+
+TEST(PluginRegistryTest, CreateComponentThroughTheDescriptor) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto handle = must_load(registry, kGoodPlugin);
+	ASSERT_NE(handle, nullptr);
+	boost::asio::io_context io_context;
+	const datadog::create_params params{
+	    .component_name = "test_plugin#0",
+	    .params = {{"enabled", false}, {"count", std::int64_t{42}}},
+	    .executor = io_context.get_executor(),
+	};
+	auto component = handle->create(params);
+	ASSERT_NE(component, nullptr);
+	EXPECT_EQ(component->component_name(), "test_plugin#0");
+	EXPECT_EQ(component->plugin_name(), kGoodPlugin);
+	const auto &ref = component->config();
+	EXPECT_EQ(find_field(ref, "enabled").get(), datadog::config_value{false});
+	EXPECT_EQ(find_field(ref, "count").get(), datadog::config_value{std::int64_t{42}});
+	EXPECT_EQ(find_field(ref, "log_level").get(), datadog::config_value{std::string{"info"}});
+	// run() is a coroutine: creating the awaitable does not start it (the manager co_spawns it on
+	// the component's strand in phase 5); destroying it unstarted is a no-op.
+	EXPECT_NO_THROW({
+		const auto awaitable = component->run();
+		(void)awaitable;
+	});
+}
+
+TEST(PluginRegistryTest, CreateWithUnknownKeyThrows) {
+	datadog::plugin_registry registry({test_plugin_dir()});
+	const auto handle = must_load(registry, kGoodPlugin);
+	ASSERT_NE(handle, nullptr);
+	boost::asio::io_context io_context;
+	const datadog::create_params params{
+	    .component_name = "test_plugin#1",
+	    .params = {{"no_such_key", true}},
+	    .executor = io_context.get_executor(),
+	};
+	EXPECT_THROW(handle->create(params), std::invalid_argument);
 }
