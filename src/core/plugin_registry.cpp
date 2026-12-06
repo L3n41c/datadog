@@ -268,6 +268,7 @@ plugin_registry::load(std::string_view name) {
 			});
 		}
 		boost::dll::shared_library lib;
+		// no-dd-sa:datadog/cpp-supplychain
 		lib.load(candidate, boost::dll::load_mode::default_mode, load_ec);
 		if (load_ec) {
 			std::string message = "plugin '" + key + "': cannot load '" + candidate.string();
