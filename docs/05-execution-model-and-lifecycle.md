@@ -67,6 +67,15 @@ must handle cancellation at every suspension point (Asio cancels timers/sockets
 automatically; `co_await` points receive the cancellation). Destruction happens only after the
 coroutine has completed, and the plugin library is unloaded only after destruction (doc 02).
 
+These two operations are implemented once in `src/core/executors.{hpp,cpp}` and reused by the
+manager (doc 06): `launch_component(component_launch, component&)` does the `co_spawn` with
+`bind_cancellation_slot` and the posting completion handler, and `post_component_stop(strand,
+signal)` does the posted emission. The completion handler also captures the stop signal's
+`shared_ptr` by value: the coroutine's cancellation slot points into the signal's own storage,
+so the signal must stay alive until the coroutine frame (which holds the handler) is destroyed —
+the capture is released exactly when the frame clears the slot, so a `cancellation_signal` never
+outlives nor predeceases its coroutine.
+
 ## Signals
 
 An `asio::signal_set` on the control `io_context`:
@@ -137,6 +146,12 @@ plugins). They are not optional style rules — violating one reintroduces a rac
   `std::mutex` in component hot paths (strands serialize); the control plane needs none either.
 - No blocking calls in handlers (`run()`, socket callbacks, timers). Long CPU work is chunked
   and re-posted.
+- Runner threads wrap `io_context::run()` in an exception-recovery loop (catch `std::exception`
+  and catch-all): a handler that throws is reported (core log channel) and `run()` is
+  re-entered — a throwing handler must never permanently kill a worker or the control thread
+  (Asio requirement). `stop()` called from a handler on the thread being stopped only requests
+  the stop (the self-join is skipped); the join happens on a later `stop()` from another thread,
+  so members are never destroyed while the runner is still unwinding.
 - `datadogctl` is also fully Asio-based: it creates its own `io_context`, connects to the
   control socket with `local::stream_protocol`, `co_spawn`s one coroutine, and `run()`s until
   the response arrives.

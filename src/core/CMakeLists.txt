@@ -3,8 +3,15 @@
 # libdatadog_core.so: shared core library linked by datadogd, datadogctl and every plugin (doc 08).
 # Public symbols are exported with DATADOG_API; everything else is hidden.
 
-add_library(datadog_core SHARED core.cpp config.cpp config_grammar.cpp logging.cpp plugin_api.cpp
-                                plugin_registry.cpp)
+add_library(
+    datadog_core SHARED
+    core.cpp
+    config.cpp
+    config_grammar.cpp
+    executors.cpp
+    logging.cpp
+    plugin_api.cpp
+    plugin_registry.cpp)
 add_library(Datadog::core ALIAS datadog_core)
 
 target_compile_definitions(datadog_core PRIVATE DATADOG_CORE_BUILD)
