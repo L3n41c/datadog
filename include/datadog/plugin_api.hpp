@@ -20,8 +20,11 @@
 namespace datadog {
 
 /// ABI version of the plugin interface. A plugin whose descriptor carries a different version
-/// is rejected at load time with a clear error (doc 02).
-inline constexpr std::uint32_t kPluginAbiVersion = 1;
+/// is rejected at load time with a clear error (doc 02). Bumped on every change to the layout
+/// of types crossing the plugin boundary (plugin_descriptor callbacks, component, config_ref,
+/// config_schema, field_view, ...): v2 made the config names owned strings and added
+/// field_view::validate.
+inline constexpr std::uint32_t kPluginAbiVersion = 2;
 
 /// A running component instantiated from a plugin (doc 02, doc 06). The manager co_spawns
 /// run() on the component's strand and stops it through the cancellation signal (doc 05).

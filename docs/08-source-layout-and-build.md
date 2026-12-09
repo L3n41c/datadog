@@ -22,7 +22,8 @@ src/
     executors.hpp              worker pool, control plane, component launch/stop (doc 05)
     detail/make_shared.hpp         boost::make_shared wrapper, isolated for misc-include-cleaner
     detail/log_formatters.hpp      lambda record formatters + attribute extraction helpers
-    testing/                       test plugin .so sources loaded by the plugin_registry tests
+    testing/                       test plugin .so sources loaded by the plugin_registry and
+                                   component_manager tests
   datadogd/                    daemon executable (main.cpp + daemon wiring)
   datadogctl/                  CLI executable (main.cpp + command implementations)
   plugins/

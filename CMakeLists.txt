@@ -174,7 +174,8 @@ if(BUILD_TESTING AND DATADOG_BUILD_GTESTS)
         test_log_receiver_file
         test_plugin
         test_plugin_bad_abi
-        test_plugin_no_descriptor)
+        test_plugin_no_descriptor
+        test_plugin_stay)
 endif()
 
 # --- Make all targets depend on version header regeneration ---

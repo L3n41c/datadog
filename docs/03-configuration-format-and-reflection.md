@@ -236,9 +236,14 @@ On top of Describe, the core provides a small type-erased reflection layer:
 
 ```cpp
 struct field_view {
-    std::string_view name;
+    std::string name;                                        // owned: Boost.Describe names are
+                                                             // statics inside the plugin .so
     config_type type;                                        // boolean|integer|real|duration|url|string|array
     std::function<config_value()> get;                       // bound to the config instance
+    std::function<std::expected<void, std::string>(const config_value&)> validate;  // conversion only,
+                                                             // no store: lets a multi-field update be
+                                                             // validated in full before any live field
+                                                             // is modified (atomic reload, doc 06)
     std::function<std::expected<void, std::string>(const config_value&)> set;  // atomic store
 };
 
@@ -246,7 +251,7 @@ struct field_view {
 // make_config_ref() time, so no raw pointer crosses the plugin boundary (AGENTS.md).
 // Valid only while the component (and its configuration) is alive.
 struct config_ref {                    // what component::config() returns
-    std::string_view struct_name;
+    std::string struct_name;           // owned for the same reason as field names
     std::vector<field_view> fields;    // base-class fields first (common_config::log_level included)
 };
 

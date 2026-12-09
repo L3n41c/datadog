@@ -5,6 +5,7 @@
 
 add_library(
     datadog_core SHARED
+    component_manager.cpp
     core.cpp
     config.cpp
     config_grammar.cpp
@@ -33,7 +34,18 @@ endif()
 # refcount access is guarded by is_shared() inside that Boost header). The rule is objectively
 # inapplicable there, so the diagnostic is disabled for this one source file only (AGENTS.md).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set_source_files_properties(config.cpp PROPERTIES COMPILE_OPTIONS -Wno-stringop-overflow)
+    set(DATADOG_ASAN_STRINGOP_FP_SOURCES config.cpp component_manager.cpp)
+    set_source_files_properties(${DATADOG_ASAN_STRINGOP_FP_SOURCES}
+                                PROPERTIES COMPILE_OPTIONS -Wno-stringop-overflow)
+endif()
+
+# GCC with -fsanitize=thread misanalyzes Boost.Asio's aligned allocation in the system header
+# boost/asio/detail/memory.hpp (-Wmismatched-new-delete false positive, triggered where the test TU
+# instantiates the co_spawn/awaitable machinery). Same category as above: system-header false
+# positive under a sanitizer, disabled for this one source file only (AGENTS.md).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
+    set_source_files_properties(test_datadog_core.cpp component_manager.cpp
+                                PROPERTIES COMPILE_OPTIONS -Wno-mismatched-new-delete)
 endif()
 
 target_include_directories(datadog_core PUBLIC "${CMAKE_SOURCE_DIR}/include"
@@ -54,12 +66,16 @@ if(BUILD_TESTING AND DATADOG_BUILD_GTESTS)
     # So the test can include the internal detail/ headers (e.g. detail/dev_log_backend.hpp).
     target_include_directories(test_datadog_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    # Test plugin shared libraries loaded by the plugin_registry tests (doc 02). Built into this
-    # directory, next to test_datadog_core, which locates them via its own executable path.
-    set(DATADOG_TEST_PLUGINS test_plugin test_plugin_bad_abi test_plugin_no_descriptor)
+    # Test plugin shared libraries loaded by the plugin_registry and component_manager tests (docs
+    # 02, 06). Built into this directory, next to test_datadog_core, which locates them via its own
+    # executable path.
+    set(DATADOG_TEST_PLUGINS test_plugin test_plugin_bad_abi test_plugin_no_descriptor
+                             test_plugin_stay)
     foreach(plugin ${DATADOG_TEST_PLUGINS})
         if(${plugin} STREQUAL "test_plugin_no_descriptor")
             set(PLUGIN_SOURCE testing/test_plugin_no_descriptor.cpp)
+        elseif(${plugin} STREQUAL "test_plugin_stay")
+            set(PLUGIN_SOURCE testing/test_plugin_stay.cpp)
         else()
             set(PLUGIN_SOURCE testing/test_plugin.cpp)
         endif()

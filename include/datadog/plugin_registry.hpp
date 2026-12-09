@@ -95,6 +95,12 @@ class DATADOG_API plugin_registry {
 	/// when no other handle copy (e.g. held by a live component) remains.
 	void release(std::string_view name);
 
+	/// The approved-plugin allowlist (CWE-829): the names of every lib<name>.so physically
+	/// installed in the search-path directories. Callers check membership BEFORE load() so a
+	/// config/IPC-supplied name is authorized against the trusted, root-owned plugin directory
+	/// — not merely charset-validated — before any library is opened.
+	[[nodiscard]] std::vector<std::string> installed_plugins() const;
+
 	[[nodiscard]] bool is_loaded(std::string_view name) const;
 	[[nodiscard]] std::size_t loaded_count() const noexcept;
 

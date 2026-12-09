@@ -420,12 +420,20 @@ template <typename U, typename Variant>
 	}
 }
 
+// Field/struct names are OWNED strings, not string_views: they originate from Boost.Describe
+// statics compiled inside the plugin .so, so a string_view would dangle once the plugin is
+// dlclose'd (e.g. a config_schema returned by the IPC `schema` command after the last component
+// of the plugin was destroyed). Owning the names makes config_schema self-contained (doc 02).
+
 /// Type-erased view of one config field. The get/set closures are bound to the configuration
 /// instance at make_config_ref() time, so no raw pointer crosses the plugin boundary (doc 03).
 struct field_view {
-	std::string_view name;
+	std::string name;
 	config_type type;
 	std::function<config_value()> get;
+	/// Conversion-only check: same conversion as set() but no store, so a multi-field update
+	/// can be validated in full before any live field is modified (doc 06 atomicity).
+	std::function<std::expected<void, std::string>(const config_value &)> validate;
 	std::function<std::expected<void, std::string>(const config_value &)> set;
 };
 
@@ -433,21 +441,21 @@ struct field_view {
 /// Valid only while the component (and its configuration) is alive. Base-class fields come
 /// first (common_config::log_level included).
 struct config_ref {
-	std::string_view struct_name;
+	std::string struct_name;
 	std::vector<field_view> fields;
 };
 
 /// Static description of one config field: name, type and default value.
 struct field_schema {
-	std::string_view name;
+	std::string name;
 	config_type type;
 	config_value default_value;
-	std::string_view description;
+	std::string description;
 };
 
 /// Static description of a config struct, as returned by a plugin's describe_config callback.
 struct config_schema {
-	std::string_view struct_name;
+	std::string struct_name;
 	std::vector<field_schema> fields;
 };
 
@@ -471,6 +479,14 @@ template <typename T> void append_fields(config_ref &ref, T &cfg) {
 		    view.type = config_type_of<value_type>();
 		    view.get = [&cfg, pointer = member_descriptor.pointer] -> config_value {
 			    return to_config_value((cfg.*pointer).load_value());
+		    };
+		    // No capture needed: value_type is a type, and validate never touches the member.
+		    view.validate = [](const config_value &value) -> std::expected<void, std::string> {
+			    auto converted = convert<value_type>(value);
+			    if (!converted) {
+				    return std::unexpected(converted.error());
+			    }
+			    return {};
 		    };
 		    view.set = [&cfg, pointer = member_descriptor.pointer](
 		                   const config_value &value) -> std::expected<void, std::string> {
