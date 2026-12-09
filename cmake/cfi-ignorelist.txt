@@ -41,3 +41,9 @@ src:*boost/smart_ptr/detail/*
 # from the uninstrumented vcpkg libboost_log (the remote syslog backend registers its socket
 # services there), so the object's type carries no CFI metadata. Scoped to that call site.
 src:*boost/asio/detail/impl/service_registry.ipp
+
+# A log record emitted while a sink backend from the uninstrumented vcpkg libboost_log is
+# attached makes a virtual call on boost::log::sinks::sink from this header (included in the
+# instrumented TU); the vtable comes from the uninstrumented library, so the object's type
+# carries no CFI metadata. Scoped to that call site.
+src:*boost/log/sinks/sink.hpp*

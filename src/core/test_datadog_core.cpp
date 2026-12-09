@@ -11,35 +11,48 @@
 #include <datadog/severity.hpp>
 #include <datadog/version.h>
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/local/datagram_protocol.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/describe/class.hpp>
 #include <boost/json/object.hpp>
 #include <boost/log/sources/record_ostream.hpp>
 #include <boost/log/sources/severity_feature.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/url/url.hpp>
 #include <gtest/gtest.h>
 
 #include "detail/dev_log_backend.hpp"
+#include "executors.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ratio>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -49,6 +62,11 @@
 // PluginRegistryTest.UnreadableSearchDirectoryIsALoadErrorNotNotFound; glibc declares it via bits
 // headers, hence the local NOLINT (misc-include-cleaner). NOLINTNEXTLINE(misc-include-cleaner)
 #include <unistd.h>
+
+// SIGUSR1 for ExecutionModelTest.ControlPlaneDeliversSignalsOnItsStrand: a macro from the public
+// C signal header; <csignal> does not map it for misc-include-cleaner on glibc.
+// NOLINTNEXTLINE(modernize-deprecated-headers,hicpp-deprecated-headers)
+#include <signal.h>
 
 namespace {
 
@@ -121,6 +139,65 @@ class mock_component final : public datadog::component {
   private:
 	std::string name_;
 	test_config cfg_;
+	datadog::config_ref ref_;
+};
+
+// A component whose run() suspends on a long timer and records that it observed the cancellation
+// (doc 05: components must handle cancellation at every suspension point). The executor is the
+// one handed over at creation, as in production (create_params::executor, doc 02).
+class cancellable_component final : public datadog::component {
+  public:
+	cancellable_component(std::string name, boost::asio::any_io_executor executor)
+	    : name_(std::move(name)), executor_(std::move(executor)),
+	      ref_(datadog::make_config_ref(cfg_)) {}
+
+	std::string_view component_name() const noexcept override { return name_; }
+	std::string_view plugin_name() const noexcept override { return "cancellable"; }
+	const datadog::config_ref &config() noexcept override { return ref_; }
+
+	auto run() -> boost::asio::awaitable<void> override {
+		boost::asio::steady_timer timer(executor_, std::chrono::hours{1});
+		try {
+			co_await timer.async_wait();
+		} catch (const boost::system::system_error &) {
+			cancellation_observed_.store(true);
+		}
+		co_return;
+	}
+
+	[[nodiscard]] bool cancellation_observed() const noexcept {
+		return cancellation_observed_.load();
+	}
+
+  private:
+	std::string name_;
+	test_config cfg_;
+	boost::asio::any_io_executor executor_;
+	std::atomic<bool> cancellation_observed_{false};
+	datadog::config_ref ref_;
+};
+
+// A component whose run() throws: the completion handler must receive the exception (doc 05).
+class throwing_component final : public datadog::component {
+  public:
+	throwing_component(std::string name, boost::asio::any_io_executor executor)
+	    : name_(std::move(name)), executor_(std::move(executor)),
+	      ref_(datadog::make_config_ref(cfg_)) {}
+
+	std::string_view component_name() const noexcept override { return name_; }
+	std::string_view plugin_name() const noexcept override { return "throwing"; }
+	const datadog::config_ref &config() noexcept override { return ref_; }
+
+	auto run() -> boost::asio::awaitable<void> override {
+		boost::asio::steady_timer timer(executor_, std::chrono::milliseconds{1});
+		co_await timer.async_wait();
+		throw std::runtime_error("boom");
+	}
+
+  private:
+	std::string name_;
+	test_config cfg_;
+	boost::asio::any_io_executor executor_;
 	datadog::config_ref ref_;
 };
 
@@ -1633,4 +1710,352 @@ TEST(PluginRegistryTest, CreateWithUnknownKeyThrows) {
 	    .executor = io_context.get_executor(),
 	};
 	EXPECT_THROW(handle->create(params), std::invalid_argument);
+}
+
+namespace {
+
+constexpr std::chrono::seconds kWaitTimeout{10};
+constexpr int kTaskCount = 60;
+
+// Deliberately not derived from std::exception: exercises the runner's catch-all path.
+struct foreign_error {};
+
+template <typename T> void expect_ready(std::future<T> &future) {
+	ASSERT_EQ(future.wait_for(kWaitTimeout), std::future_status::ready);
+}
+
+// A running worker pool + control plane for the launch tests (doc 05); stopped in reverse
+// order by the destructor.
+class execution_fixture {
+  public:
+	execution_fixture() {
+		pool_.start();
+		control_.start();
+	}
+	~execution_fixture() {
+		control_.stop();
+		pool_.stop();
+	}
+	execution_fixture(const execution_fixture &) = delete;
+	execution_fixture &operator=(const execution_fixture &) = delete;
+	execution_fixture(execution_fixture &&) = delete;
+	execution_fixture &operator=(execution_fixture &&) = delete;
+
+	[[nodiscard]] datadog::worker_pool &pool() noexcept { return pool_; }
+	[[nodiscard]] datadog::control_plane &control() noexcept { return control_; }
+
+	[[nodiscard]] std::thread::id control_thread_id() const {
+		std::promise<std::thread::id> probe;
+		auto probe_future = probe.get_future();
+		boost::asio::post(control_.strand(),
+		                  [&probe] { probe.set_value(std::this_thread::get_id()); });
+		expect_ready(probe_future);
+		return probe_future.get();
+	}
+
+	// Launches comp on the given strand and returns a future completed with the coroutine's
+	// exception (nullptr on a clean return).
+	template <typename Component>
+	[[nodiscard]] std::future<std::exception_ptr>
+	launch(Component &comp, const boost::asio::any_io_executor &strand,
+	       const std::shared_ptr<boost::asio::cancellation_signal> &stop_signal) const {
+		const auto completed = std::make_shared<std::promise<std::exception_ptr>>();
+		auto future = completed->get_future();
+		datadog::launch_component(
+		    {
+		        .component_strand = strand,
+		        .control_strand = control_.strand(),
+		        .stop_signal = stop_signal,
+		        .on_complete =
+		            [completed](const std::exception_ptr &error) { completed->set_value(error); },
+		    },
+		    comp);
+		return future;
+	}
+
+  private:
+	datadog::worker_pool pool_{1};
+	datadog::control_plane control_;
+};
+
+} // namespace
+
+TEST(ExecutionModelTest, ResolveThreadCountDefaultsToCappedAuto) {
+	const auto resolved = datadog::resolve_thread_count({});
+	ASSERT_TRUE(resolved.has_value());
+	EXPECT_GE(*resolved, 1U);
+	EXPECT_LE(*resolved, datadog::kMaxAutoThreads);
+}
+
+TEST(ExecutionModelTest, ResolveThreadCountHonoursExplicitValue) {
+	const datadog::config_params core{{"threads", std::int64_t{4}}};
+	const auto resolved = datadog::resolve_thread_count(core);
+	ASSERT_TRUE(resolved.has_value());
+	EXPECT_EQ(*resolved, 4U);
+}
+
+TEST(ExecutionModelTest, ResolveThreadCountZeroMeansAuto) {
+	const datadog::config_params core{{"threads", std::int64_t{0}}};
+	const auto resolved = datadog::resolve_thread_count(core);
+	ASSERT_TRUE(resolved.has_value());
+	EXPECT_GE(*resolved, 1U);
+	EXPECT_LE(*resolved, datadog::kMaxAutoThreads);
+}
+
+TEST(ExecutionModelTest, ResolveThreadCountRejectsBadValues) {
+	const datadog::config_params negative{{"threads", std::int64_t{-1}}};
+	EXPECT_FALSE(datadog::resolve_thread_count(negative).has_value());
+	const datadog::config_params not_an_integer{{"threads", true}};
+	const auto resolved = datadog::resolve_thread_count(not_an_integer);
+	ASSERT_FALSE(resolved.has_value());
+	EXPECT_NE(resolved.error().find("threads"), std::string::npos);
+}
+
+TEST(ExecutionModelTest, WorkerPoolRejectsZeroThreads) {
+	EXPECT_THROW(datadog::worker_pool(0), std::invalid_argument);
+}
+
+TEST(ExecutionModelTest, WorkerPoolRunsExactlyItsThreadCount) {
+	constexpr std::size_t kPoolSize = 3;
+	datadog::worker_pool pool(kPoolSize);
+	EXPECT_EQ(pool.thread_count(), kPoolSize);
+	pool.start();
+	std::mutex mutex;
+	std::set<std::thread::id> thread_ids;
+	std::atomic<int> done{0};
+	std::promise<void> all_done;
+	auto all_done_future = all_done.get_future();
+	for (int task = 0; task < kTaskCount; ++task) {
+		boost::asio::post(pool.next_strand(), [&] {
+			{
+				const std::scoped_lock lock(mutex);
+				thread_ids.insert(std::this_thread::get_id());
+			}
+			if (done.fetch_add(1) + 1 == kTaskCount) {
+				all_done.set_value();
+			}
+		});
+	}
+	expect_ready(all_done_future);
+	// No thread explosion: kTaskCount tasks ran on exactly kPoolSize threads (doc 05).
+	EXPECT_EQ(thread_ids.size(), kPoolSize);
+	pool.stop();
+}
+
+TEST(ExecutionModelTest, StrandsAreAssignedRoundRobin) {
+	constexpr std::size_t kPoolSize = 2;
+	constexpr int kStrandCount = 6;
+	datadog::worker_pool pool(kPoolSize);
+	pool.start();
+	std::mutex mutex;
+	std::vector<std::thread::id> thread_of(static_cast<std::size_t>(kStrandCount));
+	std::atomic<int> done{0};
+	std::promise<void> all_done;
+	auto all_done_future = all_done.get_future();
+	for (int strand_index = 0; strand_index < kStrandCount; ++strand_index) {
+		const auto strand = pool.next_strand();
+		boost::asio::post(strand, [&, strand_index] {
+			{
+				const std::scoped_lock lock(mutex);
+				thread_of.at(static_cast<std::size_t>(strand_index)) = std::this_thread::get_id();
+			}
+			if (done.fetch_add(1) + 1 == kStrandCount) {
+				all_done.set_value();
+			}
+		});
+	}
+	expect_ready(all_done_future);
+	// Round-robin over 2 io_contexts: even strands share one thread, odd strands the other.
+	EXPECT_EQ(thread_of.at(0), thread_of.at(2));
+	EXPECT_EQ(thread_of.at(0), thread_of.at(4));
+	EXPECT_EQ(thread_of.at(1), thread_of.at(3));
+	EXPECT_EQ(thread_of.at(1), thread_of.at(5));
+	EXPECT_NE(thread_of.at(0), thread_of.at(1));
+	pool.stop();
+}
+
+TEST(ExecutionModelTest, OneStrandSerializesItsHandlers) {
+	datadog::worker_pool pool(2);
+	pool.start();
+	const auto strand = pool.next_strand();
+	std::atomic<int> inside{0};
+	std::atomic<int> max_inside{0};
+	std::atomic<int> counter{0};
+	std::promise<void> all_done;
+	auto all_done_future = all_done.get_future();
+	for (int task = 0; task < kTaskCount; ++task) {
+		boost::asio::post(strand, [&] {
+			const int now = inside.fetch_add(1) + 1;
+			int observed_max = max_inside.load();
+			while (now > observed_max && !max_inside.compare_exchange_weak(observed_max, now)) {
+			}
+			counter.fetch_add(1);
+			inside.fetch_sub(1);
+			if (counter.load() == kTaskCount) {
+				all_done.set_value();
+			}
+		});
+	}
+	expect_ready(all_done_future);
+	EXPECT_EQ(counter.load(), kTaskCount);
+	EXPECT_EQ(max_inside.load(), 1); // never two handlers of the same strand at once
+	pool.stop();
+}
+
+TEST(ExecutionModelTest, ControlPlaneDeliversSignalsOnItsStrand) {
+	datadog::control_plane control;
+	control.start();
+	std::promise<std::thread::id> control_thread;
+	auto control_thread_future = control_thread.get_future();
+	boost::asio::post(control.strand(),
+	                  [&] { control_thread.set_value(std::this_thread::get_id()); });
+	expect_ready(control_thread_future);
+	const auto control_thread_id = control_thread_future.get();
+
+	std::promise<std::pair<int, std::thread::id>> received;
+	auto received_future = received.get_future();
+	boost::asio::post(control.strand(), [&] {
+		control.signals().async_wait([&](const auto &error_code, int signal_number) {
+			if (!error_code) {
+				received.set_value({signal_number, std::this_thread::get_id()});
+			}
+		});
+	});
+	EXPECT_EQ(std::raise(SIGUSR1), 0);
+	expect_ready(received_future);
+	const auto [signal_number, handler_thread] = received_future.get();
+	EXPECT_EQ(signal_number, SIGUSR1);
+	// The async_wait handler ran on the control strand (doc 05).
+	EXPECT_EQ(handler_thread, control_thread_id);
+	control.stop();
+}
+
+TEST(ExecutionModelTest, LaunchCompletesOnTheControlStrand) {
+	execution_fixture fixture;
+	const auto control_thread_id = fixture.control_thread_id();
+	mock_component comp("mock#0");
+	std::promise<std::pair<std::exception_ptr, std::thread::id>> completed;
+	auto completed_future = completed.get_future();
+	datadog::launch_component(
+	    {
+	        .component_strand = fixture.pool().next_strand(),
+	        .control_strand = fixture.control().strand(),
+	        .stop_signal = std::make_shared<boost::asio::cancellation_signal>(),
+	        .on_complete =
+	            [&](const std::exception_ptr &error) {
+		            completed.set_value({error, std::this_thread::get_id()});
+	            },
+	    },
+	    comp);
+	expect_ready(completed_future);
+	const auto [error, completion_thread] = completed_future.get();
+	EXPECT_EQ(error, nullptr); // clean return
+	EXPECT_EQ(completion_thread, control_thread_id);
+}
+
+TEST(ExecutionModelTest, PostedStopCancelsTheComponentCoroutine) {
+	execution_fixture fixture;
+	const auto strand = fixture.pool().next_strand();
+	cancellable_component comp("cancel#0", strand);
+	const auto stop_signal = std::make_shared<boost::asio::cancellation_signal>();
+	auto completed_future = fixture.launch(comp, strand, stop_signal);
+	// Stopping = posting the emission of the stop signal onto the component's own strand.
+	datadog::post_component_stop(strand, stop_signal);
+	expect_ready(completed_future);
+	EXPECT_EQ(completed_future.get(), nullptr); // the component caught the cancellation
+	EXPECT_TRUE(comp.cancellation_observed());
+}
+
+TEST(ExecutionModelTest, ThrowingRunReportsTheExceptionToTheCompletion) {
+	execution_fixture fixture;
+	const auto strand = fixture.pool().next_strand();
+	throwing_component comp("boom#0", strand);
+	const auto stop_signal = std::make_shared<boost::asio::cancellation_signal>();
+	auto completed_future = fixture.launch(comp, strand, stop_signal);
+	expect_ready(completed_future);
+	const auto error = completed_future.get();
+	ASSERT_NE(error, nullptr);
+	EXPECT_THROW(std::rethrow_exception(error), std::runtime_error);
+}
+
+TEST(ExecutionModelTest, CompletionBroadcastsToEveryRegisteredWaiter) {
+	// The waiter pattern of doc 06: persistent stop state plus a waiter list invoked all at
+	// once on the control strand when the completion arrives.
+	struct stop_state {
+		bool stopped = false;
+		std::vector<std::function<void()>> waiters;
+	};
+	constexpr int kWaiterCount = 3;
+	execution_fixture fixture;
+	const auto stop = std::make_shared<stop_state>();
+	std::atomic<int> woken{0};
+	std::promise<void> all_woken;
+	auto all_woken_future = all_woken.get_future();
+	for (int waiter_index = 0; waiter_index < kWaiterCount; ++waiter_index) {
+		stop->waiters.emplace_back([&] {
+			if (woken.fetch_add(1) + 1 == kWaiterCount) {
+				all_woken.set_value();
+			}
+		});
+	}
+	mock_component comp("broadcast#0");
+	datadog::launch_component(
+	    {
+	        .component_strand = fixture.pool().next_strand(),
+	        .control_strand = fixture.control().strand(),
+	        .stop_signal = std::make_shared<boost::asio::cancellation_signal>(),
+	        .on_complete =
+	            [stop](const std::exception_ptr &) {
+		            stop->stopped = true;
+		            for (const auto &waiter : std::exchange(stop->waiters, {})) {
+			            waiter();
+		            }
+	            },
+	    },
+	    comp);
+	expect_ready(all_woken_future);
+	EXPECT_EQ(woken.load(), kWaiterCount);
+	EXPECT_TRUE(stop->stopped);
+	EXPECT_TRUE(stop->waiters.empty());
+}
+
+TEST(ExecutionModelTest, WorkerThreadSurvivesAHandlerException) {
+	datadog::worker_pool pool(1);
+	pool.start();
+	const auto strand = pool.next_strand();
+	std::promise<void> threw;
+	auto threw_future = threw.get_future();
+	boost::asio::post(strand, [&] {
+		threw.set_value();
+		throw std::runtime_error("handler boom");
+	});
+	expect_ready(threw_future);
+	// Even a non-std::exception must not kill the worker: the catch-all re-enters run().
+	std::promise<void> threw_unknown;
+	auto threw_unknown_future = threw_unknown.get_future();
+	boost::asio::post(strand, [&] {
+		threw_unknown.set_value();
+		// NOLINTNEXTLINE(bugprone-std-exception-baseclass,hicpp-exception-baseclass)
+		throw foreign_error{};
+	});
+	expect_ready(threw_unknown_future);
+	// The worker re-entered run(): a later handler still runs on it (doc 05).
+	std::promise<void> after;
+	auto after_future = after.get_future();
+	boost::asio::post(strand, [&] { after.set_value(); });
+	expect_ready(after_future);
+	pool.stop();
+}
+
+TEST(ExecutionModelTest, ControlStopFromItsOwnThreadIsSafe) {
+	datadog::control_plane control;
+	control.start();
+	std::promise<void> stopped;
+	auto stopped_future = stopped.get_future();
+	boost::asio::post(control.strand(), [&] {
+		control.stop(); // self-join would throw std::system_error — only requests the stop here
+		stopped.set_value();
+	});
+	expect_ready(stopped_future);
+	control.stop(); // from this thread: joins the now-finished control thread
 }

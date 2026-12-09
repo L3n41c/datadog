@@ -18,7 +18,8 @@ src/
   core/                        target datadog_core → libdatadog_core.so (shared by all)
     CMakeLists.txt
     config.cpp  plugin_api.cpp  config_grammar.cpp  plugin_registry.cpp
-    component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
+    executors.cpp  component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
+    executors.hpp              worker pool, control plane, component launch/stop (doc 05)
     detail/make_shared.hpp         boost::make_shared wrapper, isolated for misc-include-cleaner
     detail/log_formatters.hpp      lambda record formatters + attribute extraction helpers
     testing/                       test plugin .so sources loaded by the plugin_registry tests
