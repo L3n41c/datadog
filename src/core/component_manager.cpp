@@ -2,6 +2,7 @@
 
 #include <datadog/component_manager.hpp>
 
+#include "detail/wait_until.hpp"
 #include "executors.hpp"
 
 #include <datadog/config.hpp>
@@ -14,14 +15,12 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/cancellation_type.hpp>
 // co_spawn is declared through the BOOST_ASIO_INITFN_AUTO_RESULT_TYPE macros, so
 // misc-include-cleaner cannot see it (same NOLINT as src/core/executors.cpp).
 #include <boost/asio/co_spawn.hpp> // NOLINT(misc-include-cleaner)
 #include <boost/asio/post.hpp>
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/object.hpp>
 #include <boost/log/sources/record_ostream.hpp>
@@ -29,7 +28,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -113,25 +111,6 @@ class gate_guard {
 	std::reference_wrapper<detail::operation_gate> gate_;
 };
 
-/// Suspends the calling coroutine until `woken` is set, by waiting on a never-expiring timer
-/// bound to `signal`'s cancellation slot: the emission cancels the wait and the loop re-checks
-/// `woken`. Control strand only (the slot is connected synchronously, before any suspension,
-/// so an emission can never be missed). Coroutine parameters are taken by value: they are
-/// copied into the coroutine frame, so they stay valid for the whole suspension.
-auto wait_until(boost::asio::any_io_executor strand,
-                std::shared_ptr<boost::asio::cancellation_signal> signal,
-                std::shared_ptr<std::atomic<bool>> woken) -> boost::asio::awaitable<void> {
-	while (!woken->load(std::memory_order_acquire)) {
-		boost::asio::steady_timer timer(strand, std::chrono::hours{1});
-		// as_tuple: the cancellation of the wait is delivered as an error_code, not thrown.
-		auto [wait_error] = co_await timer.async_wait(boost::asio::bind_cancellation_slot(
-		    signal->slot(), boost::asio::as_tuple(boost::asio::use_awaitable)));
-		if (!wait_error) {
-			continue; // spurious timer expiry: re-check `woken` and wait again
-		}
-	}
-}
-
 /// Registers a waiter on `stop` and suspends until the completion broadcast (doc 06); returns
 /// immediately when the stop state is already stopped. Control strand only: the check and the
 /// waiter registration happen synchronously, before any suspension (doc 05 invariant 1), and
@@ -145,7 +124,7 @@ auto wait_for_completion(boost::asio::any_io_executor strand, std::shared_ptr<st
 			signal->emit(boost::asio::cancellation_type::all);
 			woken->store(true, std::memory_order_release);
 		});
-		co_await wait_until(strand, signal, woken);
+		co_await detail::wait_until(strand, signal, woken);
 	}
 }
 
@@ -360,7 +339,7 @@ auto operation_gate::acquire() -> boost::asio::awaitable<void> {
 		std::shared_ptr<gate_waiter> waiter_;
 	};
 	const waiter_guard guard{*this, waiter};
-	co_await wait_until(strand_, waiter->signal, waiter->woken);
+	co_await detail::wait_until(strand_, waiter->signal, waiter->woken);
 	// Resumed by release_on_strand(): the gate ownership was transferred to this operation
 	// (busy_ stays true on purpose). The guard's destructor sees woken == true and does nothing.
 }

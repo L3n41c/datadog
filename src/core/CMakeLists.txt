@@ -10,6 +10,10 @@ add_library(
     config.cpp
     config_grammar.cpp
     executors.cpp
+    ipc.cpp
+    ipc_client.cpp
+    ipc_commands.cpp
+    ipc_server.cpp
     logging.cpp
     plugin_api.cpp
     plugin_registry.cpp)
@@ -34,7 +38,8 @@ endif()
 # refcount access is guarded by is_shared() inside that Boost header). The rule is objectively
 # inapplicable there, so the diagnostic is disabled for this one source file only (AGENTS.md).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(DATADOG_ASAN_STRINGOP_FP_SOURCES config.cpp component_manager.cpp)
+    set(DATADOG_ASAN_STRINGOP_FP_SOURCES config.cpp component_manager.cpp ipc.cpp ipc_commands.cpp
+                                         ipc_server.cpp test_datadog_core.cpp)
     set_source_files_properties(${DATADOG_ASAN_STRINGOP_FP_SOURCES}
                                 PROPERTIES COMPILE_OPTIONS -Wno-stringop-overflow)
 endif()
@@ -44,7 +49,7 @@ endif()
 # instantiates the co_spawn/awaitable machinery). Same category as above: system-header false
 # positive under a sanitizer, disabled for this one source file only (AGENTS.md).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
-    set_source_files_properties(test_datadog_core.cpp component_manager.cpp
+    set_source_files_properties(test_datadog_core.cpp component_manager.cpp ipc_server.cpp
                                 PROPERTIES COMPILE_OPTIONS -Wno-mismatched-new-delete)
 endif()
 

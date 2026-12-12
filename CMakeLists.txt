@@ -142,8 +142,10 @@ endif()
 add_subdirectory(src)
 
 if(BUILD_TESTING)
-    add_test(NAME datadogd-smoke COMMAND datadogd)
-    add_test(NAME datadogctl-smoke COMMAND datadogctl)
+    # Smoke tests: the real daemon needs a config file and a socket, so the smoke tests only
+    # exercise the command line (the end-to-end path is covered by test_datadogd/test_datadog_core).
+    add_test(NAME datadogd-smoke COMMAND datadogd --version)
+    add_test(NAME datadogctl-smoke COMMAND datadogctl --help)
 endif()
 
 # --- All runtime and test targets ---

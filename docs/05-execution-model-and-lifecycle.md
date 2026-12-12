@@ -82,7 +82,7 @@ An `asio::signal_set` on the control `io_context`:
 
 | Signal | Action |
 |---|---|
-| `SIGUSR1` | re-read the config file and reconcile (hot reload, doc 06) |
+| `SIGUSR1` | re-read the config file and reconcile (hot reload, doc 06); **ignored once shutdown has started** (a reload queued behind the shutdown's FIFO gate could recreate components during teardown) |
 | `SIGTERM`, `SIGINT` | graceful shutdown |
 
 Signal handling is `async_wait` on the control strand — no async-signal-unsafe code.
@@ -110,14 +110,23 @@ IPC `shutdown` command sets it **synchronously** before anything else:
    answered (doc 07). This matters because already-accepted connections keep their own
    coroutine on the control strand and could otherwise interleave at a suspension point and
    start a component after the cancellation sweep.
-1. Stop the IPC acceptor (no new connections).
-1. Drain in-flight manager operations (await in-flight operation count == 0).
-1. Post the cancellation emission onto every component's strand; wait for all `run()`
-   coroutines to finish (completion observed via the `stop_state` broadcast — doc 06).
-1. Destroy components in reverse creation order; release plugins (unload `.so` at last
-   component — doc 02).
+1. Stop the IPC acceptor (no new connections) and unlink the socket file — established
+   connections are unaffected (doc 07).
+1. Drain in-flight manager operations, then stop the components: `co_await stop_all()`
+   (doc 06) acquires the FIFO operation gate first, so every in-flight operation has fully
+   finished before the sweep; the sweep itself posts the cancellation emission onto every
+   component's strand and waits for all `run()` coroutines (completion observed via the
+   `stop_state` broadcast — doc 06), destroys components in reverse creation order and
+   releases plugins (unload `.so` at last component — doc 02).
+1. Close every IPC connection socket and await their coroutines (`close_connections()` +
+   `wait_connections_closed()`, doc 07), so no connection handler can interleave with the
+   rest of the shutdown.
 1. `core->flush()` then `remove_all_sinks()` (doc 04).
-1. Stop and join all `io_context`s and threads.
+1. Stop and join all `io_context`s and threads (the main thread joins the control and worker
+   threads; `run_daemon` in `src/datadogd/daemon.cpp` runs this whole sequence as one coroutine
+   on the control strand, triggered exactly once by the first of SIGTERM/SIGINT/IPC `shutdown`,
+   and re-runs `stop_all()` from the main thread before joining so the manager is empty even
+   on an abnormal exit path — its destructor terminates otherwise, doc 06).
 
 ## Concurrency invariants
 

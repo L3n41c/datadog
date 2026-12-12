@@ -33,7 +33,8 @@ boost::log::core::get()->add_sink(sink);
 ```
 
 `[core] log_queue: drop_on_overflow` switches to a `bounded_fifo_queue` (capacity 4096) +
-`drop_on_overflow` policy, which silently discards records on overflow, for environments
+a drop-on-overflow policy that discards records on overflow but counts them
+(`dropped_log_count()`, reported by the IPC `status` command, doc 07), for environments
 where unbounded memory growth is worse than losing logs. Either way the logging call itself
 stays non-blocking.
 
@@ -126,6 +127,8 @@ no restart, no re-creation of the component.
   `asynchronous_sink` per backend with the queue policy from `log_queue`, and the sink-side
   `Severity >= LogLevel` filter on every sink.
 - `stop_logging()` — `core->flush()` (drains every queue) then `remove_all_sinks()`.
+- `dropped_log_count()` — records discarded by bounded (`drop_on_overflow`) queues since process
+  start; reported by the IPC `status` command (doc 07).
 - `make_component_logger(name, config_atomic<severity>&)` — the per-component logger above.
 - `core_log_level()` — the daemon-wide default level atomic, initialized from
   `[core] log_level`.
