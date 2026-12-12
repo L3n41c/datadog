@@ -74,6 +74,11 @@ Agents pick this file up automatically. Mistral Vibe loads the repository-root `
 - Do not add `NOLINT`, formatter-off regions, linter exclusions, or warning
   suppressions unless the rule is objectively inapplicable. Keep every such
   exception local, name the rule, and explain why it is safe.
+- The same applies to Datadog's hosted static analyzer (the `no-dd-sa:<rule-id>`
+  inline comment, e.g. `// no-dd-sa:datadog/cpp-supplychain`): use it only when
+  the rule is objectively inapplicable — the suppression must sit on the exact
+  sink line, name the rule, and the adjacent comment must explain the real
+  control that makes it safe (see `src/core/plugin_registry.cpp`).
 - CI must check every tracked project file with its applicable formatter and
   linter. Generated files, build directories, and the `specs` submodule are
   not project source files and must not be checked as such.

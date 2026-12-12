@@ -35,7 +35,7 @@ extern "C" BOOST_SYMBOL_EXPORT const datadog::plugin_descriptor kDatadogPlugin =
 // In include/datadog/plugin_api.hpp (core):
 namespace datadog {
 
-inline constexpr std::uint32_t kPluginAbiVersion = 1;
+inline constexpr std::uint32_t kPluginAbiVersion = 2;  // see the version history below
 
 struct plugin_descriptor {
     std::string_view name;                        // plugin name, e.g. "foo" -> libfoo.so
@@ -100,10 +100,21 @@ auto descriptor = dll::import_symbol<const plugin_descriptor>(lib, "kDatadogPlug
 if (descriptor->abi_version != kPluginAbiVersion) → reject with a clear error.
 ```
 
+`kPluginAbiVersion` is bumped on every change to the layout of a type crossing the boundary
+(`plugin_descriptor`, `component`, `config_ref`, `config_schema`, `field_view`, ...). Current
+version: **2** (v1 → v2 made the config names owned `std::string` instead of `std::string_view`
+— Describe names are statics inside the plugin .so and dangled after `dlclose` — and added
+`field_view::validate`).
+
 Concrete implementation notes (`include/datadog/plugin_registry.hpp`, `src/core/plugin_registry.cpp`):
 
-- The plugin name comes from the config file, so `load()` rejects any name outside `[A-Za-z0-9_-]`
-  (`plugin_error_code::invalid_name`) — `lib<name>.so` can never escape the plugin directory.
+- The plugin name comes from the config file or an IPC caller, so it is authorized in two steps,
+  both visible before any library is opened: the charset guard (`load()` rejects any name
+  outside `[A-Za-z0-9_-]`, `plugin_error_code::invalid_name` — `lib<name>.so` can never escape
+  the plugin directory), then membership in the **approved-plugin allowlist**
+  `installed_plugins()` — the `lib<name>.so` files physically present in the search-path
+  directories (each individually trust-checked at load time, see below). A name that is
+  charset-valid but not installed is rejected with `not_found` before any probe.
 - Trust boundary (CWE-829 hardening): before `dlopen`, `load()` walks **every component** of the
   candidate's absolute path with `lstat` and rejects the load
   (`plugin_error_code::untrusted_location`) if any component is a symlink, is owned by neither

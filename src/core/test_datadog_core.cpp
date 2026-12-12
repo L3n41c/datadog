@@ -1,6 +1,7 @@
 // Unit tests for libdatadog_core.so: version, severity (doc 04), config types and reflection
 // (doc 03), plugin ABI (doc 02).
 
+#include <datadog/component_manager.hpp>
 #include <datadog/config.hpp>
 #include <datadog/config_grammar.hpp>
 #include <datadog/core.hpp>
@@ -14,12 +15,16 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/cancellation_signal.hpp>
+// co_spawn is declared through the BOOST_ASIO_INITFN_AUTO_RESULT_TYPE macros, so
+// misc-include-cleaner cannot map the symbol to this public header.
+#include <boost/asio/co_spawn.hpp> // NOLINT(misc-include-cleaner)
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/local/datagram_protocol.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/describe/class.hpp>
 #include <boost/json/object.hpp>
+#include <boost/json/value.hpp>
 #include <boost/log/sources/record_ostream.hpp>
 #include <boost/log/sources/severity_feature.hpp>
 #include <boost/system/system_error.hpp>
@@ -37,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -514,7 +520,7 @@ TEST(PluginApiTest, DescriptorMetadata) {
 	        },
 	};
 	EXPECT_EQ(descriptor.name, "mock");
-	EXPECT_EQ(descriptor.abi_version, 1U);
+	EXPECT_EQ(descriptor.abi_version, 2U);
 	EXPECT_EQ(descriptor.describe_config().fields.size(), 8U);
 }
 
@@ -1330,6 +1336,19 @@ TEST(PluginNameValidationTest, ValidatesCharset) {
 	EXPECT_FALSE(datadog::is_valid_plugin_name("a.so"));
 }
 
+TEST(PluginRegistryTest, InstalledPluginsListsTheSearchPathAsTheAllowlist) {
+	const datadog::plugin_registry registry({test_plugin_dir()});
+	const auto installed = registry.installed_plugins();
+	for (const auto name :
+	     {std::string_view{"test_plugin"}, std::string_view{"test_plugin_bad_abi"},
+	      std::string_view{"test_plugin_no_descriptor"}, std::string_view{"test_plugin_stay"}}) {
+		EXPECT_TRUE(std::ranges::find(installed, name) != installed.end()) << name;
+	}
+	// A name that is charset-valid but not installed is not in the allowlist.
+	EXPECT_TRUE(std::ranges::find(installed, std::string_view{"no_such_plugin"}) ==
+	            installed.end());
+}
+
 TEST(PluginRegistryPathTest, CorePluginPathWinsAndSplitsOnColons) {
 	const datadog::config_params core{
 	    {"plugin_path", std::string{"/opt/a:/opt/b:"}},
@@ -2058,4 +2077,622 @@ TEST(ExecutionModelTest, ControlStopFromItsOwnThreadIsSafe) {
 	});
 	expect_ready(stopped_future);
 	control.stop(); // from this thread: joins the now-finished control thread
+}
+
+namespace {
+
+constexpr int kPollAttempts = 200;
+constexpr std::chrono::milliseconds kPollInterval{5};
+constexpr std::int64_t kStayCountFive = 5;
+constexpr std::int64_t kStayCountSeven = 7;
+constexpr std::int64_t kStayCountNine = 9;
+constexpr std::int64_t kStayCountFortyThree = 43;
+constexpr std::size_t kOnePlugin = 1;
+constexpr std::size_t kTwoPlugins = 2;
+constexpr std::size_t kThreeComponents = 3;
+
+// The coroutine body of run_on_control as a plain function: a capturing lambda coroutine
+// would trip cppcoreguidelines-avoid-capturing-lambda-coroutines.
+template <typename T>
+boost::asio::awaitable<void> run_op_coro(std::shared_ptr<std::promise<T>> promise,
+                                         std::function<boost::asio::awaitable<T>()> operation) {
+	if constexpr (std::is_void_v<T>) {
+		co_await operation();
+		promise->set_value();
+	} else {
+		promise->set_value(co_await operation());
+	}
+}
+
+// Runs operation() (a callable returning an awaitable) on the control strand; the returned
+// future completes with the operation's result, or with the exception that escaped it.
+template <typename T>
+std::future<T> run_on_control(datadog::control_plane &control,
+                              std::function<boost::asio::awaitable<T>()> operation) {
+	const auto promise = std::make_shared<std::promise<T>>();
+	auto future = promise->get_future();
+	// NOLINTNEXTLINE(misc-include-cleaner) — co_spawn is macro-declared, unmappable to its header
+	boost::asio::co_spawn(control.strand(), run_op_coro<T>(promise, std::move(operation)),
+	                      [promise](const std::exception_ptr &error) mutable {
+		                      if (error != nullptr) {
+			                      promise->set_exception(error);
+		                      }
+	                      });
+	return future;
+}
+
+// The coroutine body of manager_fixture::query_value, as a plain function (same reason).
+template <typename T> boost::asio::awaitable<T> query_coro(std::function<T()> query_fn) {
+	co_return query_fn();
+}
+
+// A running worker pool + control plane + component_manager over the test plugin directory
+// (doc 06). The destructor stops every remaining component before stopping the executors.
+class manager_fixture {
+  public:
+	manager_fixture()
+	    : manager_([this] { return pool_.next_strand(); }, control_.strand(), {test_plugin_dir()}) {
+		pool_.start();
+		control_.start();
+	}
+	~manager_fixture() {
+		try {
+			auto stopped = run<void>([this] { return manager_.stop_all(); });
+			if (stopped.wait_for(kWaitTimeout) == std::future_status::ready) {
+				stopped.get();
+			}
+			control_.stop();
+			pool_.stop();
+		} catch (...) {
+			ADD_FAILURE() << "manager_fixture teardown threw";
+		}
+	}
+	manager_fixture(const manager_fixture &) = delete;
+	manager_fixture &operator=(const manager_fixture &) = delete;
+	manager_fixture(manager_fixture &&) = delete;
+	manager_fixture &operator=(manager_fixture &&) = delete;
+
+	[[nodiscard]] datadog::component_manager &manager() noexcept { return manager_; }
+
+	// Runs a manager lifecycle operation (an awaitable) on the control strand.
+	template <typename T>
+	[[nodiscard]] std::future<T> run(std::function<boost::asio::awaitable<T>()> operation) {
+		return run_on_control<T>(control_, std::move(operation));
+	}
+
+	// Runs a read-only manager query on the control strand and waits for it.
+	template <typename T> [[nodiscard]] T query_value(std::function<T()> query_fn) {
+		auto future =
+		    run<T>([query_fn = std::move(query_fn)] { return query_coro<T>(std::move(query_fn)); });
+		expect_ready(future);
+		return future.get();
+	}
+
+	[[nodiscard]] std::vector<datadog::component_info> list() {
+		return query_value<std::vector<datadog::component_info>>(
+		    [this] { return manager_.list(); });
+	}
+	[[nodiscard]] std::size_t component_count() {
+		return query_value<std::size_t>([this] { return manager_.component_count(); });
+	}
+	[[nodiscard]] std::size_t loaded_plugin_count() {
+		return query_value<std::size_t>([this] { return manager_.loaded_plugin_count(); });
+	}
+	[[nodiscard]] std::expected<boost::json::value, datadog::manager_error>
+	dump(std::optional<std::string_view> component_name) {
+		return query_value<std::expected<boost::json::value, datadog::manager_error>>(
+		    [this, component_name] { return manager_.dump(component_name); });
+	}
+	[[nodiscard]] std::expected<datadog::config_value, datadog::manager_error>
+	get_param(const datadog::param_address &target) {
+		return query_value<std::expected<datadog::config_value, datadog::manager_error>>(
+		    [this, target] { return manager_.get_param(target); });
+	}
+	[[nodiscard]] std::expected<datadog::config_schema, datadog::manager_error>
+	schema(std::string_view plugin) {
+		return query_value<std::expected<datadog::config_schema, datadog::manager_error>>(
+		    [this, plugin] { return manager_.schema(plugin); });
+	}
+
+	// Polls list() on the control strand until the component reaches the expected state.
+	[[nodiscard]] bool wait_for_state(std::string_view name, datadog::component_state state) {
+		for (int attempt = 0; attempt < kPollAttempts; ++attempt) {
+			for (const auto &info : list()) {
+				if (info.component_name == name && info.state == state) {
+					return true;
+				}
+			}
+			std::this_thread::sleep_for(kPollInterval);
+		}
+		return false;
+	}
+
+  private:
+	datadog::worker_pool pool_{1};
+	datadog::control_plane control_;
+	datadog::component_manager manager_;
+};
+
+datadog::config_section make_section(std::string plugin, std::string component_name,
+                                     datadog::config_params params) {
+	return {
+	    .plugin = std::move(plugin),
+	    .component_name = std::move(component_name),
+	    .params = std::move(params),
+	};
+}
+
+datadog::config_tree tree_with(datadog::config_section section) {
+	datadog::config_tree tree;
+	tree.sections = {
+	    std::move(section),
+	};
+	return tree;
+}
+
+// Runs an operation on the fixture's control strand and returns its result.
+template <typename T>
+T run_op(manager_fixture &fixture, std::function<boost::asio::awaitable<T>()> operation) {
+	auto future = fixture.run<T>(std::move(operation));
+	expect_ready(future);
+	return future.get();
+}
+
+datadog::reconcile_report reconcile(manager_fixture &fixture, datadog::config_tree tree) {
+	return run_op<datadog::reconcile_report>(fixture, [&fixture, tree = std::move(tree)] mutable {
+		return fixture.manager().reconcile(std::move(tree));
+	});
+}
+
+std::expected<void, datadog::manager_error> unload(manager_fixture &fixture,
+                                                   std::string component_name) {
+	return run_op<std::expected<void, datadog::manager_error>>(
+	    fixture, [&fixture, component_name = std::move(component_name)] mutable {
+		    return fixture.manager().unload_component(std::move(component_name));
+	    });
+}
+
+std::expected<void, datadog::manager_error>
+set_param(manager_fixture &fixture, datadog::param_address target, std::string value) {
+	return run_op<std::expected<void, datadog::manager_error>>(
+	    fixture, [&fixture, target = std::move(target), value = std::move(value)] mutable {
+		    return fixture.manager().set_param(std::move(target), std::move(value));
+	    });
+}
+
+std::expected<std::string, datadog::manager_error>
+load_component(manager_fixture &fixture, std::string plugin, datadog::config_params params,
+               std::optional<std::string> explicit_name) {
+	return run_op<std::expected<std::string, datadog::manager_error>>(
+	    fixture, [plugin = std::move(plugin), params = std::move(params),
+	              explicit_name = std::move(explicit_name), &fixture] mutable {
+		    return fixture.manager().load_component(std::move(plugin), std::move(params),
+		                                            std::move(explicit_name));
+	    });
+}
+
+std::expected<datadog::reconcile_report, datadog::config_error>
+load_config_file(manager_fixture &fixture, const std::filesystem::path &config_path) {
+	return run_op<std::expected<datadog::reconcile_report, datadog::config_error>>(
+	    fixture,
+	    [&fixture, &config_path] { return fixture.manager().load_config_file(config_path); });
+}
+
+void write_text_file(const std::filesystem::path &path, std::string_view text) {
+	std::ofstream out(path);
+	out << text;
+}
+
+void expect_created(const datadog::reconcile_report &report,
+                    const std::vector<std::string> &names) {
+	EXPECT_EQ(report.created, names);
+	EXPECT_TRUE(report.errors.empty());
+}
+
+// Finds one component in a list() result and checks it against the expected row.
+void expect_listed(const std::vector<datadog::component_info> &listed,
+                   const datadog::component_info &expected) {
+	const auto found = std::ranges::find_if(listed, [&expected](const auto &info) {
+		return info.component_name == expected.component_name;
+	});
+	ASSERT_NE(found, listed.end()) << "component not listed: " << expected.component_name;
+	EXPECT_EQ(found->plugin_name, expected.plugin_name);
+	EXPECT_EQ(found->state, expected.state);
+}
+
+void expect_invalid_plugin_name_rejected(manager_fixture &fixture, const std::string &name) {
+	const auto loaded = load_component(fixture, name, {}, std::nullopt);
+	ASSERT_FALSE(loaded.has_value());
+	EXPECT_EQ(loaded.error().code, datadog::manager_error_code::unknown_plugin);
+	EXPECT_NE(loaded.error().message.find("invalid plugin name"), std::string::npos);
+	const auto schema = fixture.schema(name);
+	ASSERT_FALSE(schema.has_value());
+	EXPECT_EQ(schema.error().code, datadog::manager_error_code::unknown_plugin);
+}
+
+} // namespace
+
+TEST(ComponentManagerTest, ReconcileCreatesComponentsAndLoadsPluginsOnDemand) {
+	manager_fixture fixture;
+	datadog::config_tree tree;
+	tree.sections = {
+	    make_section("test_plugin_stay", "stay#0", {{"count", kStayCountFive}}),
+	    make_section("test_plugin_stay", "stay#1", {}),
+	    make_section("test_plugin", "instant#0", {}),
+	};
+	const auto report = reconcile(fixture, std::move(tree));
+	expect_created(report, {"stay#0", "stay#1", "instant#0"});
+	EXPECT_EQ(fixture.component_count(), kThreeComponents);
+	// The two stay components share one dlopen of test_plugin_stay (doc 02).
+	EXPECT_EQ(fixture.loaded_plugin_count(), kTwoPlugins);
+	// test_plugin's run() returns immediately: its completion is broadcast on the control strand.
+	EXPECT_TRUE(fixture.wait_for_state("instant#0", datadog::component_state::stopped));
+	const auto listed = fixture.list();
+	ASSERT_EQ(listed.size(), kThreeComponents);
+	expect_listed(listed, {
+	                          .component_name = "stay#0",
+	                          .plugin_name = "test_plugin_stay",
+	                          .state = datadog::component_state::running,
+	                      });
+	expect_listed(listed, {
+	                          .component_name = "stay#1",
+	                          .plugin_name = "test_plugin_stay",
+	                          .state = datadog::component_state::running,
+	                      });
+	expect_listed(listed, {
+	                          .component_name = "instant#0",
+	                          .plugin_name = "test_plugin",
+	                          .state = datadog::component_state::stopped,
+	                      });
+	// The typed params reached the component's live config (doc 03).
+	const auto stay_dump = fixture.dump("stay#0");
+	ASSERT_TRUE(stay_dump.has_value());
+	EXPECT_EQ(stay_dump->at("count").as_int64(), kStayCountFive);
+}
+
+TEST(ComponentManagerTest, ReconcileUpdateAppliesParamsHotWithoutRestart) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                                         {{"count", kStayCountFive}}))),
+	               {"stay#0"});
+	const auto report = reconcile(
+	    fixture,
+	    tree_with(make_section("test_plugin_stay", "stay#0", {{"count", kStayCountFortyThree}})));
+	EXPECT_TRUE(report.created.empty());
+	EXPECT_TRUE(report.removed.empty());
+	EXPECT_EQ(report.updated, std::vector<std::string>{"stay#0"});
+	EXPECT_TRUE(report.errors.empty());
+	// Hot update: same live component, new value visible, still running, plugin not reloaded.
+	const auto stay_dump = fixture.dump("stay#0");
+	ASSERT_TRUE(stay_dump.has_value());
+	EXPECT_EQ(stay_dump->at("count").as_int64(), kStayCountFortyThree);
+	const auto listed = fixture.list();
+	ASSERT_EQ(listed.size(), kOnePlugin);
+	expect_listed(listed, {
+	                          .component_name = "stay#0",
+	                          .plugin_name = "test_plugin_stay",
+	                          .state = datadog::component_state::running,
+	                      });
+	EXPECT_EQ(fixture.loaded_plugin_count(), kOnePlugin);
+}
+
+TEST(ComponentManagerTest, ReconcileRemovesComponentsAndReleasesLastPlugin) {
+	manager_fixture fixture;
+	datadog::config_tree both;
+	both.sections = {
+	    make_section("test_plugin_stay", "stay#0", {}),
+	    make_section("test_plugin_stay", "stay#1", {}),
+	};
+	expect_created(reconcile(fixture, std::move(both)), {"stay#0", "stay#1"});
+	EXPECT_EQ(fixture.loaded_plugin_count(), kOnePlugin);
+
+	const auto second = reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                                              {{"count", kStayCountNine}})));
+	EXPECT_EQ(second.removed, std::vector<std::string>{"stay#1"});
+	EXPECT_TRUE(second.errors.empty());
+	EXPECT_EQ(fixture.component_count(), kOnePlugin);
+	// stay#0 still uses the plugin: no dlclose yet (doc 02).
+	EXPECT_EQ(fixture.loaded_plugin_count(), kOnePlugin);
+
+	const auto third = reconcile(fixture, datadog::config_tree{});
+	EXPECT_EQ(third.removed, std::vector<std::string>{"stay#0"});
+	EXPECT_EQ(fixture.component_count(), 0U);
+	// Last component of the plugin destroyed: the library is released (doc 02, doc 06).
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+TEST(ComponentManagerTest, LoadConfigFileParseErrorIsAtomic) {
+	manager_fixture fixture;
+	const auto unique_suffix =
+	    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+	const auto config_path =
+	    std::filesystem::temp_directory_path() / ("datadog-mgr-test-" + unique_suffix + ".conf");
+	write_text_file(config_path, "[test_plugin_stay]\nname: stay-file\ncount: 7\n");
+	const auto first = load_config_file(fixture, config_path);
+	ASSERT_TRUE(first.has_value());
+	ASSERT_EQ(first->created.size(), 1U);
+	EXPECT_EQ(first->created.front(), "stay-file");
+	EXPECT_EQ(fixture.component_count(), 1U);
+
+	// A malformed file: the parse error is reported and nothing changes (doc 06).
+	write_text_file(config_path, "[test_plugin_stay\ncount: x\n");
+	const auto second = load_config_file(fixture, config_path);
+	ASSERT_FALSE(second.has_value());
+	EXPECT_GE(second.error().line, 1U);
+	EXPECT_EQ(fixture.component_count(), 1U);
+	const auto running_dump = fixture.dump("stay-file");
+	ASSERT_TRUE(running_dump.has_value());
+	EXPECT_EQ(running_dump->at("count").as_int64(), kStayCountSeven); // old config keeps running
+	expect_listed(fixture.list(), {
+	                                  .component_name = "stay-file",
+	                                  .plugin_name = "test_plugin_stay",
+	                                  .state = datadog::component_state::running,
+	                              });
+	std::filesystem::remove(config_path);
+}
+
+TEST(ComponentManagerTest, OverlappingOperationsSerializeThroughTheFifoQueue) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {}))),
+	               {"stay#0"});
+	// Posted back-to-back: unload holds the gate during its asynchronous stop wait, so set_param
+	// must run only after the unload has fully finished (doc 06 FIFO queue) — and then finds the
+	// component gone.
+	auto unload_future = fixture.run<std::expected<void, datadog::manager_error>>(
+	    [&fixture] { return fixture.manager().unload_component("stay#0"); });
+	auto set_future = fixture.run<std::expected<void, datadog::manager_error>>([&fixture] {
+		return fixture.manager().set_param({.component = "stay#0", .key = "count"}, "42");
+	});
+	expect_ready(unload_future);
+	expect_ready(set_future);
+	EXPECT_TRUE(unload_future.get().has_value());
+	const auto set_result = set_future.get();
+	ASSERT_FALSE(set_result.has_value());
+	EXPECT_EQ(set_result.error().code, datadog::manager_error_code::unknown_component);
+	EXPECT_EQ(fixture.component_count(), 0U);
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+TEST(ComponentManagerTest, UnloadOfSpontaneouslyStoppedComponentClaimsRemovalImmediately) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin", "instant#0", {}))),
+	               {"instant#0"});
+	// run() returned on its own: the completion was already broadcast (doc 06 branch 3).
+	EXPECT_TRUE(fixture.wait_for_state("instant#0", datadog::component_state::stopped));
+	EXPECT_TRUE(unload(fixture, "instant#0").has_value());
+	EXPECT_EQ(fixture.component_count(), 0U);
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+TEST(ComponentManagerTest, DoubleUnloadReturnsUnknownComponent) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {}))),
+	               {"stay#0"});
+	EXPECT_TRUE(unload(fixture, "stay#0").has_value());
+	const auto second = unload(fixture, "stay#0");
+	ASSERT_FALSE(second.has_value());
+	EXPECT_EQ(second.error().code, datadog::manager_error_code::unknown_component);
+	EXPECT_EQ(fixture.component_count(), 0U);
+}
+
+TEST(ComponentManagerTest, SetParamAppliesValuesHot) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {}))),
+	               {"stay#0"});
+	EXPECT_TRUE(set_param(fixture, {.component = "stay#0", .key = "count"}, "43").has_value());
+	const auto count = fixture.get_param({.component = "stay#0", .key = "count"});
+	ASSERT_TRUE(count.has_value());
+	EXPECT_EQ(std::get<std::int64_t>(*count), kStayCountFortyThree);
+	// The common base-class field is hot-changeable too (common_config::log_level, doc 03).
+	EXPECT_TRUE(
+	    set_param(fixture, {.component = "stay#0", .key = "log_level"}, "debug").has_value());
+	const auto level = fixture.get_param({.component = "stay#0", .key = "log_level"});
+	ASSERT_TRUE(level.has_value());
+	EXPECT_EQ(std::get<std::string>(*level), "debug");
+}
+
+TEST(ComponentManagerTest, SetParamValidatesErrors) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {}))),
+	               {"stay#0"});
+	// "not-a-number" parses as a string, which does not convert to int64 (doc 03).
+	const auto bad = set_param(fixture, {.component = "stay#0", .key = "count"}, "not-a-number");
+	ASSERT_FALSE(bad.has_value());
+	EXPECT_EQ(bad.error().code, datadog::manager_error_code::invalid_value);
+	// The failed set left the previous value in place.
+	const auto count = fixture.get_param({.component = "stay#0", .key = "count"});
+	ASSERT_TRUE(count.has_value());
+	EXPECT_EQ(std::get<std::int64_t>(*count), 1); // schema default
+	EXPECT_EQ(set_param(fixture, {.component = "stay#0", .key = "no_such_key"}, "1").error().code,
+	          datadog::manager_error_code::unknown_key);
+	EXPECT_EQ(set_param(fixture, {.component = "ghost#0", .key = "count"}, "1").error().code,
+	          datadog::manager_error_code::unknown_component);
+	EXPECT_EQ(fixture.get_param({.component = "ghost#0", .key = "count"}).error().code,
+	          datadog::manager_error_code::unknown_component);
+	EXPECT_EQ(fixture.get_param({.component = "stay#0", .key = "no_such_key"}).error().code,
+	          datadog::manager_error_code::unknown_key);
+}
+
+TEST(ComponentManagerTest, LoadComponentDerivesNames) {
+	manager_fixture fixture;
+	const auto first = load_component(fixture, "test_plugin_stay", {}, std::nullopt);
+	ASSERT_TRUE(first.has_value());
+	EXPECT_EQ(*first, "test_plugin_stay#0");
+	const auto second = load_component(fixture, "test_plugin_stay", {}, std::nullopt);
+	ASSERT_TRUE(second.has_value());
+	EXPECT_EQ(*second, "test_plugin_stay#1");
+	const auto named = load_component(fixture, "test_plugin_stay", {}, std::string("custom"));
+	ASSERT_TRUE(named.has_value());
+	EXPECT_EQ(*named, "custom");
+	const auto duplicate = load_component(fixture, "test_plugin_stay", {}, std::string("custom"));
+	ASSERT_FALSE(duplicate.has_value());
+	EXPECT_EQ(duplicate.error().code, datadog::manager_error_code::duplicate_component);
+	const auto bad_plugin = load_component(fixture, "no_such_plugin", {}, std::nullopt);
+	ASSERT_FALSE(bad_plugin.has_value());
+	EXPECT_EQ(bad_plugin.error().code, datadog::manager_error_code::unknown_plugin);
+	EXPECT_EQ(fixture.component_count(), kThreeComponents);
+}
+
+TEST(ComponentManagerTest, InvalidPluginNamesAreRejectedBeforeAnyLoad) {
+	manager_fixture fixture;
+	// Path-traversal names are rejected by the allowlist charset (doc 02, CWE-829) before any
+	// filesystem probe; nothing is loaded.
+	for (const auto &name : {std::string("../evil"), std::string("a/b"), std::string("")}) {
+		expect_invalid_plugin_name_rejected(fixture, name);
+	}
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+TEST(ComponentManagerTest, SchemaLoadsThePluginOnDemand) {
+	manager_fixture fixture;
+	const auto schema = fixture.schema("test_plugin");
+	ASSERT_TRUE(schema.has_value());
+	ASSERT_EQ(schema->fields.size(), kThreeComponents); // log_level (base) + enabled + count
+	EXPECT_EQ(schema->fields.at(0).name, "log_level");
+	const auto bad_schema = fixture.schema("no_such_plugin");
+	ASSERT_FALSE(bad_schema.has_value());
+	EXPECT_EQ(bad_schema.error().code, datadog::manager_error_code::unknown_plugin);
+}
+
+TEST(ComponentManagerTest, ReconcileRecreatesComponentWhenPluginChanges) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "x", {}))), {"x"});
+	const auto report = reconcile(fixture, tree_with(make_section("test_plugin", "x", {})));
+	EXPECT_EQ(report.created, std::vector<std::string>{"x"});
+	EXPECT_TRUE(report.errors.empty());
+	// test_plugin's run() returns immediately: wait for its broadcast completion first.
+	EXPECT_TRUE(fixture.wait_for_state("x", datadog::component_state::stopped));
+	const auto listed = fixture.list();
+	ASSERT_EQ(listed.size(), 1U);
+	expect_listed(listed, {
+	                          .component_name = "x",
+	                          .plugin_name = "test_plugin",
+	                          .state = datadog::component_state::stopped,
+	                      });
+	// test_plugin_stay was released (its last component destroyed), test_plugin loaded.
+	EXPECT_EQ(fixture.loaded_plugin_count(), kOnePlugin);
+}
+
+TEST(ComponentManagerTest, ReconcileUpdateIsAtomicPerComponent) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                                         {{"count", kStayCountFive}}))),
+	               {"stay#0"});
+	// One valid key + one unknown key: nothing is applied, the component is not reported as
+	// updated, and the error names the component (doc 06).
+	const auto report = reconcile(
+	    fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                    {{"count", kStayCountNine}, {"no_such_key", true}})));
+	EXPECT_TRUE(report.updated.empty());
+	ASSERT_EQ(report.errors.size(), 1U);
+	EXPECT_EQ(report.errors.front().component_name, "stay#0");
+	const auto stay_dump = fixture.dump("stay#0");
+	ASSERT_TRUE(stay_dump.has_value());
+	EXPECT_EQ(stay_dump->at("count").as_int64(), kStayCountFive); // unchanged
+	// Same with a type mismatch on count plus a valid log_level change: all-or-nothing.
+	const auto report2 =
+	    reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                              {
+	                                                  {"log_level", std::string("debug")},
+	                                                  {"count", std::string("not-an-int")},
+	                                              })));
+	EXPECT_TRUE(report2.updated.empty());
+	ASSERT_EQ(report2.errors.size(), 1U);
+	const auto dump2 = fixture.dump("stay#0");
+	ASSERT_TRUE(dump2.has_value());
+	EXPECT_EQ(dump2->at("count").as_int64(), kStayCountFive); // unchanged
+	EXPECT_EQ(dump2->at("log_level").as_string(), "info");    // unchanged
+}
+
+TEST(ComponentManagerTest, ReconcileUpdateRestoresSchemaDefaultsForRemovedKeys) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0",
+	                                                         {{"count", kStayCountSeven}}))),
+	               {"stay#0"});
+	// Reload without `count`: the key falls back to its schema default (doc 03), so a reload
+	// converges to the same configuration as a fresh load of the same file.
+	const auto report =
+	    reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {})));
+	EXPECT_TRUE(report.errors.empty());
+	EXPECT_EQ(report.updated, std::vector<std::string>{"stay#0"}); // changed: 7 -> default 1
+	const auto dump = fixture.dump("stay#0");
+	ASSERT_TRUE(dump.has_value());
+	EXPECT_EQ(dump->at("count").as_int64(), 1); // schema default of stay_config::count
+	// Reloading the identical section again changes nothing and is not reported as updated.
+	const auto again =
+	    reconcile(fixture, tree_with(make_section("test_plugin_stay", "stay#0", {})));
+	EXPECT_TRUE(again.updated.empty());
+	EXPECT_TRUE(again.errors.empty());
+}
+
+TEST(ComponentManagerTest, ReconcileKeepsOldComponentWhenReplacementFails) {
+	manager_fixture fixture;
+	expect_created(reconcile(fixture, tree_with(make_section("test_plugin_stay", "x", {}))), {"x"});
+	// Same component name, different plugin that does not exist: the replacement is built and
+	// fails BEFORE the old entry is removed, so the old component keeps running (doc 06).
+	const auto report = reconcile(fixture, tree_with(make_section("no_such_plugin", "x", {})));
+	EXPECT_TRUE(report.created.empty());
+	ASSERT_EQ(report.errors.size(), 1U);
+	EXPECT_EQ(report.errors.front().component_name, "x");
+	const auto listed = fixture.list();
+	ASSERT_EQ(listed.size(), 1U);
+	expect_listed(listed, {
+	                          .component_name = "x",
+	                          .plugin_name = "test_plugin_stay",
+	                          .state = datadog::component_state::running,
+	                      });
+}
+
+TEST(ComponentManagerTest, FailedCreationReleasesThePlugin) {
+	manager_fixture fixture;
+	// count as a string is rejected by the plugin factory: invalid_config, and the plugin
+	// loaded for the attempt is released again because no live component uses it (doc 02).
+	const auto result = load_component(fixture, "test_plugin_stay",
+	                                   {{"count", std::string("not-an-int")}}, std::nullopt);
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, datadog::manager_error_code::invalid_config);
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+TEST(ComponentManagerTest, AutomaticNamesProbeForAFreeOccurrence) {
+	manager_fixture fixture;
+	const auto first = load_component(fixture, "test_plugin_stay", {}, std::nullopt);
+	ASSERT_TRUE(first.has_value());
+	EXPECT_EQ(*first, "test_plugin_stay#0");
+	const auto second = load_component(fixture, "test_plugin_stay", {}, std::nullopt);
+	ASSERT_TRUE(second.has_value());
+	EXPECT_EQ(*second, "test_plugin_stay#1");
+	// Punch a hole: unload #0 while #1 stays. The next automatic name must probe for a free
+	// occurrence instead of colliding with the still-live #1.
+	ASSERT_TRUE(unload(fixture, "test_plugin_stay#0").has_value());
+	const auto third = load_component(fixture, "test_plugin_stay", {}, std::nullopt);
+	ASSERT_TRUE(third.has_value());
+	EXPECT_EQ(*third, "test_plugin_stay#0");
+	EXPECT_EQ(fixture.component_count(), 2U);
+}
+
+TEST(ComponentManagerTest, LoadConfigFileReadErrorIsReportedNotThrown) {
+	manager_fixture fixture;
+	// A directory opens as an ifstream but throws from the file buffer on read (libstdc++):
+	// the failure must come back as a config_error, never escape the expected.
+	const auto result = load_config_file(fixture, std::filesystem::temp_directory_path());
+	ASSERT_FALSE(result.has_value());
+	EXPECT_NE(result.error().message.find("cannot read"), std::string::npos);
+	EXPECT_EQ(fixture.component_count(), 0U);
+}
+
+TEST(ComponentManagerTest, StopAllStopsEverythingAndReleasesPlugins) {
+	manager_fixture fixture;
+	datadog::config_tree tree;
+	tree.sections = {
+	    make_section("test_plugin_stay", "stay#0", {}),
+	    make_section("test_plugin", "instant#0", {}),
+	};
+	expect_created(reconcile(fixture, std::move(tree)), {"stay#0", "instant#0"});
+	EXPECT_EQ(fixture.component_count(), kTwoPlugins);
+	EXPECT_EQ(fixture.loaded_plugin_count(), kTwoPlugins);
+	run_op<void>(fixture, [&fixture] { return fixture.manager().stop_all(); });
+	EXPECT_TRUE(fixture.list().empty());
+	EXPECT_EQ(fixture.component_count(), 0U);
+	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
 }

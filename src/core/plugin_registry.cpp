@@ -323,6 +323,30 @@ void plugin_registry::release(std::string_view name) {
 	loaded_.erase(std::string(name));
 }
 
+std::vector<std::string> plugin_registry::installed_plugins() const {
+	// The allowlist is the set of lib<name>.so files physically present in the search-path
+	// directories (each entry individually trust-checked at load time, doc 02). Directory
+	// iteration errors are skipped: load() will report them precisely if the plugin is asked
+	// for.
+	std::vector<std::string> names;
+	for (const auto &dir : search_path_) {
+		std::error_code iter_error;
+		for (const auto &entry : std::filesystem::directory_iterator(dir, iter_error)) {
+			if (iter_error) {
+				break;
+			}
+			const auto &filename = entry.path().filename().string();
+			// Inverse of the "lib" + name + suffix decoration done in load().
+			if (filename.starts_with("lib") && filename.ends_with(".so")) {
+				names.push_back(filename.substr(3, filename.size() - 3 - 3));
+			}
+		}
+	}
+	std::ranges::sort(names);
+	names.erase(std::ranges::unique(names).begin(), names.end());
+	return names;
+}
+
 bool plugin_registry::is_loaded(std::string_view name) const {
 	return loaded_.contains(std::string(name));
 }

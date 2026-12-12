@@ -139,6 +139,22 @@ plugins). They are not optional style rules — violating one reintroduces a rac
 1. **Broadcast, never channels, for multi-waiter completion.** Asio channels consume one
    message per receiver; completion is published as persistent state (`stop_state`) plus a
    waiter list that is invoked all at once on the control strand (doc 06).
+1. **Never `dlclose` a plugin while one of its coroutine frames may still be alive.** When a
+   `co_spawn`'d coroutine finishes, Asio's `~awaitable_thread` *posts* the coroutine frame's
+   unwinding (destruction) onto the component executor — it does not run it inline, and the
+   completion notification reaches the control strand *before* that post is even queued. The
+   frame's code is instantiated inside the plugin `.so`, so unloading the library before that
+   posted unwind executes jumps into unmapped memory (intermittent SEGV, pc == fault address).
+   The manager therefore waits for **two sequential strand round-trips**
+   (`wait_for_frame_unwind`: two `co_await post(strand, as_tuple(use_awaitable))` after the
+   completion wait) before destroying the component and releasing the plugin handle (doc 06).
+   Two round-trips — not one — because only the second is formally ordered after the unwind
+   post: it is enqueued after the first round-trip executed on the component strand, and the
+   unwind post was enqueued by the component thread no later than that, so on the FIFO strand
+   the unwind always runs before the second round-trip. Additionally, the component's
+   `stop_state` carries a `shared_ptr` to the plugin descriptor, so the `.so` stays mapped until
+   the stop state — and the `exception_ptr` it may hold, whose type may be implemented in the
+   plugin — is destroyed.
 
 ## Rules
 
