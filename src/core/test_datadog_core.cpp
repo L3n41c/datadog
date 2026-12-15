@@ -5,6 +5,7 @@
 #include <datadog/config.hpp>
 #include <datadog/config_grammar.hpp>
 #include <datadog/core.hpp>
+#include <datadog/ipc.hpp>
 #include <datadog/logging.hpp>
 #include <datadog/paths.h>
 #include <datadog/plugin_api.hpp>
@@ -20,6 +21,7 @@
 #include <boost/asio/co_spawn.hpp> // NOLINT(misc-include-cleaner)
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/local/datagram_protocol.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/describe/class.hpp>
@@ -27,12 +29,14 @@
 #include <boost/json/value.hpp>
 #include <boost/log/sources/record_ostream.hpp>
 #include <boost/log/sources/severity_feature.hpp>
+#include <boost/system/detail/error_code.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/url/url.hpp>
 #include <gtest/gtest.h>
 
 #include "detail/dev_log_backend.hpp"
 #include "executors.hpp"
+#include "testing/ipc_test_client.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +51,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1339,9 +1344,12 @@ TEST(PluginNameValidationTest, ValidatesCharset) {
 TEST(PluginRegistryTest, InstalledPluginsListsTheSearchPathAsTheAllowlist) {
 	const datadog::plugin_registry registry({test_plugin_dir()});
 	const auto installed = registry.installed_plugins();
-	for (const auto name :
-	     {std::string_view{"test_plugin"}, std::string_view{"test_plugin_bad_abi"},
-	      std::string_view{"test_plugin_no_descriptor"}, std::string_view{"test_plugin_stay"}}) {
+	for (const auto name : {
+	         std::string_view{"test_plugin"},
+	         std::string_view{"test_plugin_bad_abi"},
+	         std::string_view{"test_plugin_no_descriptor"},
+	         std::string_view{"test_plugin_stay"},
+	     }) {
 		EXPECT_TRUE(std::ranges::find(installed, name) != installed.end()) << name;
 	}
 	// A name that is charset-valid but not installed is not in the allowlist.
@@ -2695,4 +2703,513 @@ TEST(ComponentManagerTest, StopAllStopsEverythingAndReleasesPlugins) {
 	EXPECT_TRUE(fixture.list().empty());
 	EXPECT_EQ(fixture.component_count(), 0U);
 	EXPECT_EQ(fixture.loaded_plugin_count(), 0U);
+}
+
+// ---------------------------------------------------------------------------
+// IPC control plane (doc 07): protocol (de)serialization, peer credentials, and the end-to-end
+// server tests over a temporary Unix socket.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A fresh temporary directory per fixture, removed at teardown.
+std::filesystem::path temp_dir_for(const std::string &label) {
+	static std::atomic<int> counter{0};
+	auto dir = std::filesystem::temp_directory_path() /
+	           ("datadog-ipc-test-" + std::to_string(::getpid()) + "-" + label + "-" +
+	            std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
+	std::filesystem::create_directories(dir);
+	return dir;
+}
+
+// A running worker pool + control plane + component_manager + ipc_server over a temporary Unix
+// socket (doc 07). The server is NOT started by the constructor; tests call start_server() so
+// they can install logging first when they need to capture audit lines.
+class ipc_fixture {
+  public:
+	ipc_fixture()
+	    : dir_(temp_dir_for("server")), socket_path_(dir_ / "control.sock"),
+	      config_path_(dir_ / "datadog.conf"),
+	      manager_([this] { return pool_.next_strand(); }, control_.strand(), {test_plugin_dir()}),
+	      server_(control_.strand(), pool_.next_strand(), manager_, socket_path_, config_path_,
+	              [this] { shutdown_callback_called_.store(true, std::memory_order_release); }) {
+		pool_.start();
+		control_.start();
+	}
+	~ipc_fixture() {
+		try {
+			auto stopped = run<void>([this] { return manager_.stop_all(); });
+			if (stopped.wait_for(kWaitTimeout) == std::future_status::ready) {
+				stopped.get();
+			}
+			control_.stop();
+			pool_.stop();
+		} catch (...) {
+			ADD_FAILURE() << "ipc_fixture teardown threw";
+		}
+		std::error_code error;
+		std::filesystem::remove_all(dir_, error);
+	}
+	ipc_fixture(const ipc_fixture &) = delete;
+	ipc_fixture &operator=(const ipc_fixture &) = delete;
+	ipc_fixture(ipc_fixture &&) = delete;
+	ipc_fixture &operator=(ipc_fixture &&) = delete;
+
+	[[nodiscard]] const std::filesystem::path &socket_path() const noexcept { return socket_path_; }
+	[[nodiscard]] const std::filesystem::path &config_path() const noexcept { return config_path_; }
+	[[nodiscard]] const std::filesystem::path &dir() const noexcept { return dir_; }
+	[[nodiscard]] datadog::ipc_server &server() noexcept { return server_; }
+	[[nodiscard]] bool shutdown_callback_called() const noexcept {
+		return shutdown_callback_called_.load(std::memory_order_acquire);
+	}
+
+	template <typename T>
+	[[nodiscard]] std::future<T> run(std::function<boost::asio::awaitable<T>()> operation) {
+		return run_on_control<T>(control_, std::move(operation));
+	}
+	template <typename T> [[nodiscard]] T query_value(std::function<T()> query_fn) {
+		auto future =
+		    run<T>([query_fn = std::move(query_fn)] { return query_coro<T>(std::move(query_fn)); });
+		expect_ready(future);
+		return future.get();
+	}
+	[[nodiscard]] std::expected<void, std::string> start_server() {
+		return query_value<std::expected<void, std::string>>([this] { return server_.start(); });
+	}
+	// Sets the draining flag on the control strand (doc 05 shutdown step 1).
+	void set_draining() {
+		(void)query_value<bool>([this] {
+			server_.set_draining();
+			return server_.draining();
+		});
+	}
+
+	// One IPC call over a fresh connection (doc 07).
+	[[nodiscard]] std::expected<datadog::ipc_response, datadog::ipc_error>
+	call(std::string command, boost::json::value args) {
+		return datadog::testing::ipc_call(socket_path_, std::move(command), std::move(args));
+	}
+
+  private:
+	std::filesystem::path dir_;
+	std::filesystem::path socket_path_;
+	std::filesystem::path config_path_;
+	datadog::worker_pool pool_{1};
+	datadog::control_plane control_;
+	datadog::component_manager manager_;
+	datadog::ipc_server server_;
+	std::atomic<bool> shutdown_callback_called_{false};
+};
+
+boost::json::object
+ipc_args(std::initializer_list<std::pair<std::string_view, boost::json::value>> items) {
+	boost::json::object args;
+	for (const auto &[key, value] : items) {
+		args.emplace(key, value);
+	}
+	return args;
+}
+
+// Polls a predicate until true or the deadline (used for asynchronously-set flags).
+template <typename F> bool wait_until_true(const F &predicate) {
+	for (int attempt = 0; attempt < kPollAttempts; ++attempt) {
+		if (predicate()) {
+			return true;
+		}
+		std::this_thread::sleep_for(kPollInterval);
+	}
+	return predicate();
+}
+
+// The error of a response known to carry one (the !ok responses built/parsed in these tests).
+[[nodiscard]] datadog::ipc_error error_of(const datadog::ipc_response &response) {
+	return response.error.value_or(datadog::ipc_error{});
+}
+
+} // namespace
+
+TEST(IpcProtocolTest, ParseRequestValid) {
+	const auto request = datadog::parse_request(
+	    R"({"id": 7, "cmd": "set", "args": {"component": "a", "key": "k", "value": "debug"}})");
+	ASSERT_TRUE(request.has_value());
+	EXPECT_EQ(request->id, 7U);
+	EXPECT_EQ(request->cmd, "set");
+	ASSERT_TRUE(request->args.is_object());
+	EXPECT_EQ((*request->args.as_object().if_contains("component")).as_string(), "a");
+}
+
+TEST(IpcProtocolTest, ParseRequestDefaultsAndRejectsMalformed) {
+	const auto minimal = datadog::parse_request(R"({"cmd": "list"})");
+	ASSERT_TRUE(minimal.has_value());
+	EXPECT_EQ(minimal->id, 0U);
+	EXPECT_TRUE(minimal->args.is_object());
+	EXPECT_TRUE(minimal->args.as_object().empty());
+	EXPECT_FALSE(datadog::parse_request("not json").has_value());
+	EXPECT_FALSE(datadog::parse_request(R"([1, 2])").has_value());
+	EXPECT_FALSE(datadog::parse_request(R"({"id": 1})").has_value());   // no cmd
+	EXPECT_FALSE(datadog::parse_request(R"({"cmd": 42})").has_value()); // cmd not a string
+	EXPECT_FALSE(datadog::parse_request(R"({"cmd": "x", "args": 1})").has_value());
+	EXPECT_FALSE(datadog::parse_request(R"({"cmd": "x", "id": -3})").has_value());
+	const auto bad = datadog::parse_request("not json");
+	ASSERT_FALSE(bad.has_value());
+	EXPECT_EQ(bad.error().code, "bad_request");
+}
+
+TEST(IpcProtocolTest, ResponseRoundTrip) {
+	const datadog::ipc_response ok_response{
+	    .id = 3,
+	    .ok = true,
+	    .result = boost::json::object{{"component", "foo#0"}},
+	    .error = std::nullopt,
+	};
+	const auto line = datadog::serialize_response(ok_response);
+	EXPECT_EQ(line.find('\n'), std::string::npos); // single line (doc 07)
+	const auto parsed = datadog::parse_response(line);
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_EQ(parsed->id, 3U);
+	ASSERT_TRUE(parsed->ok);
+	EXPECT_EQ((*parsed->result.as_object().if_contains("component")).as_string(), "foo#0");
+
+	const datadog::ipc_response error_response{
+	    .id = 4,
+	    .ok = false,
+	    .result = boost::json::value{nullptr},
+	    .error =
+	        datadog::ipc_error{.code = "unknown_component", .message = "no component named 'baz'"},
+	};
+	const auto parsed_error = datadog::parse_response(datadog::serialize_response(error_response));
+	ASSERT_TRUE(parsed_error.has_value());
+	EXPECT_FALSE(parsed_error->ok);
+	ASSERT_TRUE(parsed_error->error.has_value());
+	EXPECT_EQ(error_of(*parsed_error).code, "unknown_component");
+	EXPECT_EQ(error_of(*parsed_error).message, "no component named 'baz'");
+	EXPECT_FALSE(datadog::parse_response("garbage").has_value());
+}
+
+TEST(IpcProtocolTest, RequestRoundTrip) {
+	const datadog::ipc_request request{
+	    .id = 9,
+	    .cmd = "get",
+	    .args = boost::json::object{{"component", "a"}, {"key", "log_level"}},
+	};
+	const auto parsed = datadog::parse_request(datadog::serialize_request(request));
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_EQ(parsed->id, 9U);
+	EXPECT_EQ(parsed->cmd, "get");
+	EXPECT_EQ((*parsed->args.as_object().if_contains("key")).as_string(), "log_level");
+}
+
+TEST(IpcProtocolTest, SocketPathFromParams) {
+	const auto defaulted = datadog::socket_path_from_params({});
+	ASSERT_TRUE(defaulted.has_value());
+	EXPECT_EQ(*defaulted, std::filesystem::path{std::string(datadog::kDefaultSocketPath)});
+	const auto custom =
+	    datadog::socket_path_from_params({{"socket", std::string("/tmp/custom.sock")}});
+	ASSERT_TRUE(custom.has_value());
+	EXPECT_EQ(*custom, std::filesystem::path("/tmp/custom.sock"));
+	const auto wrong_type = datadog::socket_path_from_params({{"socket", std::int64_t{42}}});
+	EXPECT_FALSE(wrong_type.has_value());
+}
+
+TEST(IpcProtocolTest, PeerCredentialsComeFromSoPeercred) {
+	// A real connected Unix socket pair: SO_PEERCRED must report this process (doc 07).
+	const auto dir = temp_dir_for("peercred");
+	const auto path = dir / "pair.sock";
+	boost::asio::io_context io_context;
+	boost::asio::local::stream_protocol::acceptor acceptor(
+	    io_context, boost::asio::local::stream_protocol::endpoint(path.string()));
+	boost::asio::local::stream_protocol::socket client(io_context);
+	boost::system::error_code error;
+	const auto connect_result =
+	    client.connect(boost::asio::local::stream_protocol::endpoint(path.string()), error);
+	(void)connect_result;
+	ASSERT_FALSE(error);
+	boost::asio::local::stream_protocol::socket server_side(io_context);
+	const auto accept_result = acceptor.accept(server_side, error);
+	(void)accept_result;
+	ASSERT_FALSE(error);
+	const auto peer = datadog::query_peer_credentials(server_side);
+	EXPECT_EQ(peer.uid, static_cast<std::uint32_t>(::geteuid()));
+	EXPECT_EQ(peer.gid, static_cast<std::uint32_t>(::getegid()));
+	EXPECT_EQ(peer.pid, static_cast<std::uint32_t>(::getpid()));
+	// The user-name lookup is a separate (potentially blocking) step, run off the control strand
+	// by the server (doc 05); here it is called directly on the test thread.
+	const auto user_name = datadog::lookup_user_name(peer.uid);
+	EXPECT_FALSE(user_name.empty()); // a local passwd entry must exist for the euid
+	std::error_code fs_error;
+	std::filesystem::remove_all(dir, fs_error);
+}
+
+TEST(IpcServerTest, StartBindsSocketWith0660AndListIsEmpty) {
+	ipc_fixture fixture;
+	const auto started = fixture.start_server();
+	ASSERT_TRUE(started.has_value()) << started.error();
+	std::error_code error;
+	ASSERT_TRUE(std::filesystem::exists(fixture.socket_path(), error));
+	// Permissions 0660: owner root, group datadog — the only authorization layer (doc 07).
+	const auto perms = std::filesystem::status(fixture.socket_path(), error).permissions();
+	EXPECT_NE((perms & std::filesystem::perms::owner_read) | std::filesystem::perms::owner_write |
+	              std::filesystem::perms::group_read | std::filesystem::perms::group_write,
+	          std::filesystem::perms::none);
+	EXPECT_EQ(perms & std::filesystem::perms::others_read, std::filesystem::perms::none);
+	const auto response = fixture.call("list", {});
+	ASSERT_TRUE(response.has_value());
+	ASSERT_TRUE(response->ok);
+	ASSERT_TRUE(response->result.is_array());
+	EXPECT_TRUE(response->result.as_array().empty());
+}
+
+TEST(IpcServerTest, LoadListGetSetUnloadEndToEnd) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+
+	const auto loaded = fixture.call("load", ipc_args({
+	                                             {"plugin", "test_plugin_stay"},
+	                                             {"params", boost::json::object{{"count", "5"}}},
+	                                         }));
+	ASSERT_TRUE(loaded.has_value());
+	ASSERT_TRUE(loaded->ok) << error_of(*loaded).message;
+	EXPECT_EQ((*loaded->result.as_object().if_contains("component")).as_string(),
+	          "test_plugin_stay#0");
+
+	const auto listed = fixture.call("list", {});
+	ASSERT_TRUE(listed.has_value() && listed->ok);
+	ASSERT_EQ(listed->result.as_array().size(), 1U);
+	const auto &row = listed->result.as_array().front().as_object();
+	EXPECT_EQ((*row.if_contains("component")).as_string(), "test_plugin_stay#0");
+	EXPECT_EQ((*row.if_contains("plugin")).as_string(), "test_plugin_stay");
+	EXPECT_EQ((*row.if_contains("state")).as_string(), "running");
+
+	const auto got =
+	    fixture.call("get", ipc_args({{"component", "test_plugin_stay#0"}, {"key", "count"}}));
+	ASSERT_TRUE(got.has_value() && got->ok);
+	EXPECT_EQ(got->result.as_int64(), 5);
+
+	// Hot update through the doc-03 value grammar: "9" parses as an integer (doc 07).
+	const auto set = fixture.call(
+	    "set", ipc_args({{"component", "test_plugin_stay#0"}, {"key", "count"}, {"value", "9"}}));
+	ASSERT_TRUE(set.has_value() && set->ok);
+	const auto got_after =
+	    fixture.call("get", ipc_args({{"component", "test_plugin_stay#0"}, {"key", "count"}}));
+	ASSERT_TRUE(got_after.has_value() && got_after->ok);
+	EXPECT_EQ(got_after->result.as_int64(), 9);
+
+	// An enum field parses by name; a bad value is an invalid_value error, a bad key unknown_key.
+	const auto set_level = fixture.call(
+	    "set",
+	    ipc_args({{"component", "test_plugin_stay#0"}, {"key", "log_level"}, {"value", "debug"}}));
+	ASSERT_TRUE(set_level.has_value() && set_level->ok);
+	const auto got_level =
+	    fixture.call("get", ipc_args({{"component", "test_plugin_stay#0"}, {"key", "log_level"}}));
+	ASSERT_TRUE(got_level.has_value() && got_level->ok);
+	EXPECT_EQ(got_level->result.as_string(), "debug");
+	const auto bad_value = fixture.call(
+	    "set",
+	    ipc_args({{"component", "test_plugin_stay#0"}, {"key", "count"}, {"value", "notanumber"}}));
+	ASSERT_TRUE(bad_value.has_value());
+	EXPECT_FALSE(bad_value->ok);
+	EXPECT_EQ(error_of(*bad_value).code, "invalid_value");
+	const auto bad_key = fixture.call(
+	    "set", ipc_args({{"component", "test_plugin_stay#0"}, {"key", "nope"}, {"value", "1"}}));
+	ASSERT_TRUE(bad_key.has_value() && !bad_key->ok);
+	EXPECT_EQ(error_of(*bad_key).code, "unknown_key");
+	const auto bad_component =
+	    fixture.call("get", ipc_args({{"component", "ghost"}, {"key", "count"}}));
+	ASSERT_TRUE(bad_component.has_value() && !bad_component->ok);
+	EXPECT_EQ(error_of(*bad_component).code, "unknown_component");
+
+	const auto unloaded = fixture.call("unload", ipc_args({{"component", "test_plugin_stay#0"}}));
+	ASSERT_TRUE(unloaded.has_value() && unloaded->ok);
+	const auto listed_after = fixture.call("list", {});
+	ASSERT_TRUE(listed_after.has_value() && listed_after->ok);
+	EXPECT_TRUE(listed_after->result.as_array().empty());
+	const auto unloaded_again =
+	    fixture.call("unload", ipc_args({{"component", "test_plugin_stay#0"}}));
+	ASSERT_TRUE(unloaded_again.has_value() && !unloaded_again->ok);
+	EXPECT_EQ(error_of(*unloaded_again).code, "unknown_component");
+}
+
+TEST(IpcServerTest, SchemaAndDump) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+
+	const auto schema = fixture.call("schema", ipc_args({{"plugin", "test_plugin_stay"}}));
+	ASSERT_TRUE(schema.has_value() && schema->ok);
+	const auto &fields = (*schema->result.as_object().if_contains("fields")).as_array();
+	// common_config::log_level comes first (base-class fields first, doc 03).
+	ASSERT_FALSE(fields.empty());
+	const auto &first = fields.front().as_object();
+	EXPECT_EQ((*first.if_contains("name")).as_string(), "log_level");
+	EXPECT_EQ((*first.if_contains("type")).as_string(), "string");
+	EXPECT_EQ((*first.if_contains("default")).as_string(), "info");
+	bool found_count = false;
+	for (const auto &field : fields) {
+		if ((*field.as_object().if_contains("name")).as_string() == "count") {
+			found_count = true;
+			EXPECT_EQ((*field.as_object().if_contains("type")).as_string(), "integer");
+			EXPECT_EQ((*field.as_object().if_contains("default")).as_int64(), 1);
+		}
+	}
+	EXPECT_TRUE(found_count);
+
+	const auto bad_schema = fixture.call("schema", ipc_args({{"plugin", "no_such_plugin"}}));
+	ASSERT_TRUE(bad_schema.has_value() && !bad_schema->ok);
+	EXPECT_EQ(error_of(*bad_schema).code, "unknown_plugin");
+
+	const auto loaded = fixture.call("load", ipc_args({
+	                                             {"plugin", "test_plugin_stay"},
+	                                             {"params", boost::json::object{{"count", "5"}}},
+	                                         }));
+	ASSERT_TRUE(loaded.has_value() && loaded->ok);
+
+	const auto dump_all = fixture.call("dump", {});
+	ASSERT_TRUE(dump_all.has_value() && dump_all->ok);
+	const auto *component_dump = dump_all->result.as_object().if_contains("test_plugin_stay#0");
+	ASSERT_NE(component_dump, nullptr);
+	EXPECT_EQ((*component_dump->as_object().if_contains("count")).as_int64(), 5);
+
+	const auto dump_one = fixture.call("dump", ipc_args({{"component", "test_plugin_stay#0"}}));
+	ASSERT_TRUE(dump_one.has_value() && dump_one->ok);
+	EXPECT_EQ((*dump_one->result.as_object().if_contains("count")).as_int64(), 5);
+
+	const auto dump_unknown = fixture.call("dump", ipc_args({{"component", "ghost"}}));
+	ASSERT_TRUE(dump_unknown.has_value() && !dump_unknown->ok);
+	EXPECT_EQ(error_of(*dump_unknown).code, "unknown_component");
+}
+
+TEST(IpcServerTest, StatusReportsDaemonInfo) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+	const auto status = fixture.call("status", {});
+	ASSERT_TRUE(status.has_value() && status->ok);
+	const auto &result = status->result.as_object();
+	EXPECT_FALSE((*result.if_contains("version")).as_string().empty());
+	EXPECT_GE((*result.if_contains("uptime_seconds")).as_double(), 0.0);
+	// Small non-negative integers come back from the JSON round trip as int64.
+	EXPECT_EQ((*result.if_contains("components")).as_int64(), 0);
+	EXPECT_EQ((*result.if_contains("plugins")).as_int64(), 0);
+	EXPECT_TRUE(result.if_contains("dropped_logs") != nullptr);
+}
+
+TEST(IpcServerTest, ReloadReconcilesTheConfigFile) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+
+	write_text_file(fixture.config_path(), "[test_plugin_stay]\ncount: 5\n");
+	const auto first = fixture.call("reload", {});
+	ASSERT_TRUE(first.has_value());
+	ASSERT_TRUE(first->ok);
+	ASSERT_EQ((*first->result.as_object().if_contains("created")).as_array().size(), 1U);
+	EXPECT_EQ((*first->result.as_object().if_contains("created")).as_array().front().as_string(),
+	          "test_plugin_stay#0");
+
+	// A malformed file is an invalid_config error and leaves the running component untouched.
+	write_text_file(fixture.config_path(), "[test_plugin_stay\n");
+	const auto broken = fixture.call("reload", {});
+	ASSERT_TRUE(broken.has_value());
+	EXPECT_FALSE(broken->ok);
+	EXPECT_EQ(error_of(*broken).code, "invalid_config");
+	EXPECT_NE(error_of(*broken).message.find("1:"), std::string::npos);
+	const auto still_there = fixture.call("list", {});
+	ASSERT_TRUE(still_there.has_value() && still_there->ok);
+	EXPECT_EQ(still_there->result.as_array().size(), 1U);
+
+	// Removing the section removes the component (doc 06).
+	write_text_file(fixture.config_path(), "[core]\nthreads: 1\n");
+	const auto second = fixture.call("reload", {});
+	ASSERT_TRUE(second.has_value() && second->ok);
+	EXPECT_EQ((*second->result.as_object().if_contains("removed")).as_array().front().as_string(),
+	          "test_plugin_stay#0");
+	const auto listed = fixture.call("list", {});
+	ASSERT_TRUE(listed.has_value() && listed->ok);
+	EXPECT_TRUE(listed->result.as_array().empty());
+}
+
+TEST(IpcServerTest, UnknownCommandAndMalformedLine) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+	const auto unknown = fixture.call("frobnicate", {});
+	ASSERT_TRUE(unknown.has_value());
+	EXPECT_FALSE(unknown->ok);
+	EXPECT_EQ(error_of(*unknown).code, "unknown_command");
+	const auto raw = datadog::testing::raw_exchange(fixture.socket_path(), "this is not json\n");
+	ASSERT_TRUE(raw.has_value());
+	const auto parsed = datadog::parse_response(*raw);
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_FALSE(parsed->ok);
+	EXPECT_EQ(error_of(*parsed).code, "bad_request");
+}
+
+TEST(IpcServerTest, DrainingRejectsMutatingCommandsButNotReadOnly) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+	fixture.set_draining();
+	ASSERT_TRUE(fixture.server().draining());
+
+	const auto set =
+	    fixture.call("set", ipc_args({{"component", "x"}, {"key", "k"}, {"value", "1"}}));
+	ASSERT_TRUE(set.has_value());
+	EXPECT_FALSE(set->ok);
+	EXPECT_EQ(error_of(*set).code, "shutting_down");
+	for (const auto &command : {"load", "unload", "reload"}) {
+		const auto rejected =
+		    fixture.call(command, ipc_args({{"component", "x"}, {"plugin", "x"}}));
+		ASSERT_TRUE(rejected.has_value());
+		EXPECT_FALSE(rejected->ok) << command;
+		EXPECT_EQ(error_of(*rejected).code, "shutting_down") << command;
+	}
+	// Read-only commands stay available while draining (doc 07).
+	const auto list = fixture.call("list", {});
+	ASSERT_TRUE(list.has_value() && list->ok);
+	const auto status = fixture.call("status", {});
+	ASSERT_TRUE(status.has_value() && status->ok);
+}
+
+TEST(IpcServerTest, ShutdownCommandSetsDrainingAndTriggersTheCallback) {
+	ipc_fixture fixture;
+	ASSERT_TRUE(fixture.start_server().has_value());
+	const auto shutdown = fixture.call("shutdown", {});
+	ASSERT_TRUE(shutdown.has_value() && shutdown->ok);
+	// The callback is posted after the response was written (doc 05).
+	EXPECT_TRUE(wait_until_true([&fixture] { return fixture.shutdown_callback_called(); }));
+	EXPECT_TRUE(fixture.server().draining());
+	// Draining was set synchronously by the command: later mutating commands are rejected.
+	const auto set =
+	    fixture.call("set", ipc_args({{"component", "x"}, {"key", "k"}, {"value", "1"}}));
+	ASSERT_TRUE(set.has_value());
+	EXPECT_FALSE(set->ok);
+	EXPECT_EQ(error_of(*set).code, "shutting_down");
+	// A second shutdown is rejected as well.
+	const auto again = fixture.call("shutdown", {});
+	ASSERT_TRUE(again.has_value());
+	EXPECT_FALSE(again->ok);
+	EXPECT_EQ(error_of(*again).code, "shutting_down");
+}
+
+TEST(IpcServerTest, AuditLineContainsCommandAndPeerCredentials) {
+	ipc_fixture fixture;
+	// Capture the logs on a file sink (doc 04); the audit channel is "audit" (doc 07).
+	const auto log_path = fixture.dir() / "daemon.log";
+	const auto target = datadog::parse_log_target("file:" + log_path.string());
+	ASSERT_TRUE(target.has_value());
+	datadog::logging_config logging_config{};
+	logging_config.target = *target;
+	const auto started = datadog::start_logging(logging_config);
+	ASSERT_TRUE(started.has_value()) << started.error();
+	ASSERT_TRUE(fixture.start_server().has_value());
+
+	const auto response = fixture.call("list", {});
+	ASSERT_TRUE(response.has_value() && response->ok);
+	// Let the asynchronous sink drain, then flush and remove the sinks (doc 04).
+	datadog::stop_logging();
+
+	const std::ifstream log_file(log_path);
+	std::ostringstream content;
+	content << log_file.rdbuf();
+	const auto text = content.str();
+	EXPECT_NE(text.find("[audit]"), std::string::npos);
+	EXPECT_NE(text.find("cmd=list"), std::string::npos);
+	EXPECT_NE(text.find("uid=" + std::to_string(::geteuid())), std::string::npos);
+	EXPECT_NE(text.find("pid=" + std::to_string(::getpid())), std::string::npos);
+	EXPECT_NE(text.find("gid=" + std::to_string(::getegid())), std::string::npos);
 }

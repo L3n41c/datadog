@@ -1,8 +1,15 @@
+# clang-analyzer-core.CallAndMessage and -clang-analyzer-core.NullDereference are disabled:
+# objectively inapplicable to Boost.Asio coroutines — the analyzer cannot model the
+# heap-allocated coroutine frame, so every co_await in an awaitable coroutine reports false
+# positives inside boost/asio/impl/awaitable.hpp, and analyzer diagnostics bypass the header
+# filters (verified on clang 21/23). All other analyzer checks stay enabled (docs/08).
 Checks: >
   -*,
   bugprone-*,
   cert-*,
   clang-analyzer-*,
+  -clang-analyzer-core.CallAndMessage,
+  -clang-analyzer-core.NullDereference,
   concurrency-*,
   cppcoreguidelines-*,
   hicpp-*,
@@ -14,5 +21,7 @@ Checks: >
   -portability-avoid-pragma-once,
   readability-*
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*'
+# Only project files are linted: third-party headers (vcpkg/system Boost) are not ours to
+# fix. Project files still match: their paths contain datadog/src/ or datadog/include/.
+HeaderFilterRegex: '.*datadog/(src|include)/.*'
 FormatStyle: file

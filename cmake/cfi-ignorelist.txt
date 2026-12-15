@@ -7,12 +7,26 @@ fun:_ZNK9__gnu_cxx16__aligned_buffer*6_M_ptrEv
 # uninstrumented vcpkg library, so CFI has no type metadata for this otherwise valid cast.
 fun:_ZN5boost4json6detail16default_resource3getEv
 
+[cfi-derived-cast]
+# boost::any's any_cast on a value stored by the uninstrumented vcpkg libboost_program_options
+# (variables_map holds option values as boost::any) casts placeholder* to holder<T>*; the
+# vtable comes from the uninstrumented library, so the cast's type carries no CFI metadata.
+# Despite the runtime message "base-to-derived cast", the firing check is cfi-derived-cast
+# (verified empirically with clang 23: [cfi-downcast] does not suppress it). Scoped to that
+# call site.
+src:*boost/any.hpp*
+
 [cfi-icall]
 # boost::asio's service registry calls service factory functions that live in the
 # uninstrumented vcpkg libboost_log (the syslog backend's socket implementation registers asio
 # services there); those targets carry no CFI type metadata, so the indirect call at this call
 # site cannot be checked. Suppressed by call-site source file.
 src:*boost/asio/detail/impl/service_registry.ipp
+
+# boost::log's type dispatcher invokes a formatter function pointer stored by the uninstrumented
+# vcpkg libboost_log (e.g. the string stream inserter); the target carries no CFI type metadata.
+# Scoped to that call site.
+src:*boost/log/utility/type_dispatch/type_dispatcher.hpp*
 
 [cfi-nvcall]
 # Calls to this allocator have the same missing vtable metadata as default_resource::get.
@@ -47,3 +61,25 @@ src:*boost/asio/detail/impl/service_registry.ipp
 # instrumented TU); the vtable comes from the uninstrumented library, so the object's type
 # carries no CFI metadata. Scoped to that call site.
 src:*boost/log/sinks/sink.hpp*
+
+# boost::system::error_code::message()/clear() make a virtual call on the error_category
+# singleton from these headers (inlined into the instrumented TU); the vtable comes from the
+# uninstrumented libboost_system, so the object's type carries no CFI metadata. Scoped to those
+# call sites.
+src:*boost/system/detail/error_category.hpp*
+src:*boost/system/detail/error_code.hpp*
+
+# boost::any's vtable walk on the placeholder stored in boost::program_options' variables_map:
+# the concrete placeholders are instantiated inside the uninstrumented libboost_program_options,
+# so their vtables carry no CFI metadata (some call sites are reported with an unknown file, hence
+# scoped by type). Project code never instantiates placeholder/holder itself, so the type
+# scoping cannot hide a project-created object.
+src:*boost/any.hpp*
+type:boost::any::placeholder
+type:boost::anys::detail::placeholder
+
+# Calling what() on a boost::program_options::error caught in the CLI parsers makes a virtual call
+# on an object whose vtable comes from the uninstrumented libboost_program_options. Scoped to those
+# two call-site files (no polymorphic project objects live there).
+src:*datadogd/cli.cpp
+src:*datadogctl/cli.cpp

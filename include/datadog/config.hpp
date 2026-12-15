@@ -49,6 +49,9 @@ enum class config_type : std::uint8_t {
 	array,
 };
 
+/// Name of a config_type ("boolean", "integer", ...), used by the IPC `schema` command (doc 07).
+[[nodiscard]] DATADOG_API std::string_view to_string(config_type type) noexcept;
+
 /// A scalar (non-array) configuration value.
 using config_scalar = std::variant<std::monostate, bool, std::int64_t, double,
                                    std::chrono::nanoseconds, boost::urls::url, std::string>;

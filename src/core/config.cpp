@@ -145,6 +145,28 @@ std::string format_array_element(const config_scalar &element) {
 
 } // namespace
 
+std::string_view to_string(config_type type) noexcept {
+	switch (type) {
+	case config_type::none:
+		return "none";
+	case config_type::boolean:
+		return "boolean";
+	case config_type::integer:
+		return "integer";
+	case config_type::real:
+		return "real";
+	case config_type::duration:
+		return "duration";
+	case config_type::url:
+		return "url";
+	case config_type::string:
+		return "string";
+	case config_type::array:
+		return "array";
+	}
+	std::unreachable();
+}
+
 std::string to_string(const config_scalar &value) {
 	return std::visit([](const auto &raw) { return format_scalar(raw); }, value);
 }

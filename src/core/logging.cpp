@@ -32,7 +32,6 @@
 #include <boost/log/sinks/async_frontend.hpp>
 #include <boost/log/sinks/basic_sink_backend.hpp>
 #include <boost/log/sinks/bounded_fifo_queue.hpp>
-#include <boost/log/sinks/drop_on_overflow.hpp>
 #include <boost/log/sinks/frontend_requirements.hpp>
 #include <boost/log/sinks/syslog_backend.hpp>
 #include <boost/log/sinks/syslog_constants.hpp>
@@ -54,6 +53,7 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -125,6 +125,27 @@ void report_backend_error() {
 	}
 }
 
+/// Records discarded by bounded (drop_on_overflow) queues since process start, reported by the
+/// IPC `status` command (doc 07). Relaxed: the counter is informational, not a synchronization
+/// point. Function-local static so no non-const global exists (AGENTS.md).
+std::atomic<std::uint64_t> &dropped_logs_counter() {
+	static std::atomic<std::uint64_t> counter{0};
+	return counter;
+}
+
+/// Overflow strategy of the bounded queue: count the discarded record (doc 04) and drop it,
+/// same behavior as sinks::drop_on_overflow plus the counter read by dropped_log_count().
+struct count_and_drop_on_overflow {
+	template <typename LockT>
+	static bool on_overflow([[maybe_unused]] const logging::record_view &record,
+	                        [[maybe_unused]] LockT &lock) {
+		dropped_logs_counter().fetch_add(1, std::memory_order_relaxed);
+		return false; // discard the record
+	}
+	static void on_queue_space_available() {}
+	static void interrupt() {}
+};
+
 /// Wraps a backend in an asynchronous sink (its own feeding thread drains the queue, so the
 /// logging call itself never blocks) and registers it on the core (doc 04).
 template <typename Backend>
@@ -132,7 +153,7 @@ void add_async_sink(const boost::shared_ptr<logging::core> &core,
                     const boost::shared_ptr<Backend> &backend, bool drop_on_overflow,
                     const logging::formatter &formatter) {
 	if (drop_on_overflow) {
-		using queue_type = sinks::bounded_fifo_queue<kLogQueueCapacity, sinks::drop_on_overflow>;
+		using queue_type = sinks::bounded_fifo_queue<kLogQueueCapacity, count_and_drop_on_overflow>;
 		const auto sink =
 		    detail::make_shared<sinks::asynchronous_sink<Backend, queue_type>>(backend);
 		sink->set_formatter(formatter);
@@ -500,6 +521,10 @@ void stop_logging() {
 	const auto core = logging::core::get();
 	core->flush();
 	core->remove_all_sinks();
+}
+
+std::uint64_t dropped_log_count() noexcept {
+	return dropped_logs_counter().load(std::memory_order_relaxed);
 }
 
 } // namespace datadog

@@ -179,6 +179,8 @@ using config_params = std::vector<std::pair<std::string, config_value>>;  // ord
 
 `to_string(const config_value&)` formats a value back (durations keep their largest whole unit,
 URLs via `boost::urls::url::buffer()`/to-string) — used by `dump` and by error messages.
+`to_string(config_type)` gives the logical type name ("boolean", "integer", ...), used by the
+IPC `schema` command (doc 07).
 
 ## Hot-path config: atomic fields
 
