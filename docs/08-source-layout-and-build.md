@@ -11,21 +11,23 @@ include/datadog/               public headers of the core library (Doxygen-docum
   plugin_registry.hpp          Boost.Dll wrapper (load/release, refcounting)
   component_manager.hpp        doc 06
   logging.hpp                  log_target parsing, start/stop_logging sinks, make_component_logger (doc 04)
-  ipc.hpp                      protocol types (request/response), command interface
+  ipc.hpp                      protocol types (request/response), command iface, server+client
   version.h.in                 (existing) generated version header
   paths.h.in                   generated install-paths header (default plugin dir, doc 02)
 src/
   core/                        target datadog_core → libdatadog_core.so (shared by all)
     CMakeLists.txt
     config.cpp  plugin_api.cpp  config_grammar.cpp  plugin_registry.cpp
-    executors.cpp  component_manager.cpp  logging.cpp  ipc_server.cpp  ipc_client.cpp
+    executors.cpp  component_manager.cpp  logging.cpp  ipc.cpp  ipc_server.cpp
+    ipc_commands.cpp  ipc_client.cpp
     executors.hpp              worker pool, control plane, component launch/stop (doc 05)
     detail/make_shared.hpp         boost::make_shared wrapper, isolated for misc-include-cleaner
     detail/log_formatters.hpp      lambda record formatters + attribute extraction helpers
-    testing/                       test plugin .so sources loaded by the plugin_registry and
-                                   component_manager tests
-  datadogd/                    daemon executable (main.cpp + daemon wiring)
-  datadogctl/                  CLI executable (main.cpp + command implementations)
+    detail/wait_until.hpp          shared control-strand suspension helper (docs 05/06/07)
+    testing/                       test plugin .so sources loaded by the plugin_registry,
+                                   component_manager and IPC tests, plus ipc_test_client.hpp
+  datadogd/                    daemon executable (main.cpp, cli.cpp, daemon.cpp — doc 05 sequences)
+  datadogctl/                  CLI executable (main.cpp, cli.cpp — doc 07 client)
   plugins/
     CMakeLists.txt             datadog_plugin(name ...) helper function
     host_forwarder/            one directory per plugin → libhost_forwarder.so
@@ -91,13 +93,30 @@ primary design.
 - `cmake/cfi-ignorelist.txt` limits `cfi-unrelated-cast` exceptions to libstdc++'s
   `__aligned_buffer::_M_ptr` (raw storage before construction) and Boost.JSON's
   `default_resource::get` (singleton storage from the uninstrumented vcpkg library).
-  The same missing metadata requires `cfi-nvcall`/`cfi-vcall` exceptions, scoped by
+  The same missing metadata requires `cfi-icall`/`cfi-nvcall`/`cfi-vcall` exceptions, scoped by
   **call-site source file** (never by type, so project-created objects keep the check):
   `boost::container::pmr::memory_resource` by type for its allocator calls, and
   `bits/shared_ptr_base.h`, `boost/smart_ptr/detail/*`,
-  `boost/asio/detail/impl/service_registry.ipp` for the shared_ptr control blocks and asio
-  service objects allocated inside the uninstrumented vcpkg libraries. All other types retain
-  these call checks; indirect call checks and cross-DSO CFI remain enabled.
+  `boost/asio/detail/impl/service_registry.ipp`, `boost/log/sinks/sink.hpp`,
+  `boost/system/detail/error_category.hpp` and `boost/system/detail/error_code.hpp` (the
+  `error_code::message()` virtual call on the libboost_system singleton),
+  `boost/log/utility/type_dispatch/type_dispatcher.hpp` (formatter function pointers stored by
+  libboost_log), `boost/any.hpp` (both the placeholder vtable walk and the `any_cast`
+  base-to-derived cast on values stored by libboost_program_options), and the CLI parser files
+  `datadogd/cli.cpp` / `datadogctl/cli.cpp` (the `what()` virtual call on a
+  `boost::program_options::error` whose vtable comes from the uninstrumented
+  libboost_program_options). `boost::any::placeholder` / `boost::anys::detail::placeholder` are
+  additionally scoped by type because some of their call sites are reported with an unknown file;
+  the concrete placeholders are instantiated only inside uninstrumented libraries, so the type
+  scoping cannot hide a project-created object. All other types retain these call checks;
+  indirect call checks and cross-DSO CFI remain enabled.
+- clang-tidy's `HeaderFilterRegex` is `.*datadog/(src|include)/.*`: only project files are linted;
+  third-party headers (vcpkg/system Boost) are not ours to fix. Additionally,
+  `clang-analyzer-core.CallAndMessage` and `clang-analyzer-core.NullDereference` are disabled in
+  `.clang-tidy`: the clang static analyzer cannot model the heap-allocated coroutine frame, so
+  every `co_await` in a Boost.Asio `awaitable` coroutine reports false positives inside
+  `boost/asio/impl/awaitable.hpp`, and analyzer diagnostics bypass the header filters (verified on
+  clang 21/23). All other analyzer checks remain enabled.
 - `cmake/tsan-suppressions.txt` names the exact Boost.Log symbols of the asynchronous-sink
   queue handoff whose synchronization uses uninstrumented `boost::atomic` inline assembly
   (`intrusive_ptr` refcount swap/bool/release, `record_view::public_data::destroy`,
@@ -111,4 +130,7 @@ primary design.
   false positives of uninstrumented dependencies, which MSan cannot suppress (it has no
   suppression mechanism for uninit reports). Skipping static destruction avoids the exit-path
   one while `MSAN_OPTIONS=halt_on_error=1` stays strict for every genuine report during
-  execution, so the smoke tests keep real MSan coverage.
+  execution, so the smoke tests keep real MSan coverage. For the same reason, a bare
+  `--help`/`--version` (the only command-line argument) is handled by `early_flag_of` before
+  Boost.Program_options runs: the MSan smoke tests (`datadogd --version`, `datadogctl --help`)
+  therefore never call into the uninstrumented `libboost_program_options`.

@@ -81,4 +81,8 @@ start_logging(const logging_config &config);
 /// stopped (doc 04).
 DATADOG_API void stop_logging();
 
+/// Total number of log records discarded by bounded (drop_on_overflow) queues since process
+/// start (doc 04); reported by the IPC `status` command (doc 07).
+[[nodiscard]] DATADOG_API std::uint64_t dropped_log_count() noexcept;
+
 } // namespace datadog
